@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Vesti runtime state — conversations, memories, and anything the model wrote.
+*.db
+*.db-wal
+*.db-shm
+vesti-workspace/
+.vesti/
+
+# Local overrides
+vesti.local.toml
+.env
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

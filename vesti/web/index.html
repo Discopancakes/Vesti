@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+<meta name="theme-color" content="#0d0f13" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="description" content="A fully local AI assistant running on your own hardware.">
+
+<!-- iOS home-screen app: standalone chrome, no Safari UI. -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Vesti">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<title>Vesti</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="/static/icons/icon-192.png">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <span class="logo">V</span>
+      <div>
+        <strong>Vesti</strong>
+        <small id="status-line">connecting…</small>
+      </div>
+    </div>
+    <button class="new-chat" id="new-chat">＋ New chat</button>
+    <div class="section-label">Conversations</div>
+    <div class="conversations" id="conversations"></div>
+    <div class="sidebar-footer">
+      <button class="ghost" id="show-memories">Memory</button>
+      <button class="ghost" id="toggle-theme">Theme</button>
+      <button class="ghost" id="install" hidden>Install</button>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn" id="toggle-sidebar" aria-label="Toggle sidebar">☰</button>
+      <select id="persona" title="Persona"></select>
+      <select id="model" title="Model"></select>
+      <label class="switch" title="Let the model call tools">
+        <input type="checkbox" id="use-tools" checked><span>Tools</span>
+      </label>
+      <span class="spacer"></span>
+      <span class="pill" id="backend-pill">—</span>
+    </header>
+
+    <div class="messages" id="messages">
+      <div class="welcome">
+        <h1>Running entirely on your machine.</h1>
+        <p>No cloud, no API keys, no telemetry. Ask it anything.</p>
+        <div class="suggestions">
+          <button data-prompt="What's happening in AI this week? Search for it.">Search the web</button>
+          <button data-prompt="Write and run a Python script that plots a Mandelbrot set to mandelbrot.png">Run some code</button>
+          <button data-prompt="Remember that I prefer concise answers and I use Arch Linux.">Teach it something</button>
+          <button data-prompt="Explain how you work — your tools, your memory, your model.">How it works</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="composer">
+      <div class="attachments" id="attachments"></div>
+      <div class="composer-row">
+        <button class="icon-btn" id="attach" title="Attach an image">📎</button>
+        <textarea id="input" rows="1" placeholder="Ask anything…  (Enter to send, Shift+Enter for newline)"></textarea>
+        <button class="send" id="send" title="Send">↑</button>
+        <button class="send stop" id="stop" title="Stop" hidden>■</button>
+      </div>
+      <input type="file" id="file-input" accept="image/*" multiple hidden>
+    </div>
+  </main>
+</div>
+
+<dialog id="memory-dialog">
+  <h2>Long-term memory</h2>
+  <p class="muted">Facts Vesti chose to keep. Delete anything it got wrong.</p>
+  <div id="memory-list"></div>
+  <form method="dialog"><button class="ghost">Close</button></form>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

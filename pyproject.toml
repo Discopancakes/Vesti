@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vesti"
+version = "0.1.0"
+description = "A fully local, Grok-style AI assistant. Your models, your machine, your rules."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "httpx>=0.26",
+    "pydantic>=2.6",
+    "pydantic-settings>=2.2",
+    "numpy>=1.24",
+    "rich>=13.7",
+    "prompt_toolkit>=3.0",
+    "python-multipart>=0.0.9",
+]
+
+[project.optional-dependencies]
+voice = ["faster-whisper>=1.0", "piper-tts>=1.2", "sounddevice>=0.4"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.3"]
+
+[project.scripts]
+vesti = "vesti.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["vesti*"]
+
+[tool.setuptools.package-data]
+vesti = ["web/*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+# BLE001: tools, plugins and background tasks catch broadly on purpose -- a
+#         misbehaving tool or a missing embedding model must never take down
+#         the agent loop. Each site says why in a comment.
+# S110:   the embedding backfill is best-effort by design.
+# RUF015: reads worse than the slice it replaces in these tests.
+ignore = ["BLE001", "S110", "RUF015"]

@@ -1,0 +1,98 @@
+# Vesti configuration.
+#
+# Every value here has a sensible default — this file exists so you can see what
+# is adjustable. Delete anything you do not want to change.
+# Environment variables override this file: VESTI_MODELS__CHAT, VESTI_SERVER__PORT,
+# and so on (double underscore for nesting).
+
+# "ollama" (default) or "openai" for any OpenAI-compatible server
+# (llama.cpp --server, LM Studio, vLLM, TGI).
+backend = "ollama"
+ollama_url = "http://localhost:11434"
+# openai_base_url = "http://localhost:8000/v1"
+
+# grok | assistant | coder | tutor
+persona = "grok"
+
+# Drop .py files here to add new tools. `vesti plugin new <name>` scaffolds one.
+plugins_dir = "~/.vesti/plugins"
+
+
+[models]
+# The fallbacks. With [router] enabled, these are only used when routing
+# finds nothing better installed.
+chat   = "qwen2.5:14b-instruct"
+fast   = "qwen2.5:3b-instruct"     # titles, routing, trivial replies
+embed  = "nomic-embed-text"        # long-term memory recall
+vision = "qwen2.5vl:7b"            # images
+
+
+[router]
+# Send each request to the best model you actually have installed: code to a
+# coder model, maths to a reasoning model, images to a vision model, "hey" to
+# something small and instant. Run `vesti models` to see the current mapping.
+enabled = true
+# Have the fast model classify requests the heuristics find ambiguous.
+# More accurate, slightly slower.
+use_llm = false
+explain = true
+# Force a specific model for a category:
+# [router.prefer]
+# code = "qwen2.5-coder:32b"
+
+
+[sampling]
+temperature = 0.8
+top_p = 0.95
+num_ctx = 16384
+max_tokens = 2048
+
+
+[tools]
+enabled = [
+    "web_search", "fetch_url",
+    "run_python", "read_file", "write_file", "list_dir",
+    "remember", "recall", "forget",
+    "current_time",
+    # "shell",          # also needs allow_shell = true below
+]
+# How many tool rounds one answer may take before giving up.
+max_iterations = 8
+# File tools are confined to this directory.
+workspace = "~/vesti-workspace"
+
+# The shell tool runs arbitrary commands as your user. Off by default; turn it
+# on if you want that, it is your machine.
+allow_shell = false
+shell_timeout = 30
+python_timeout = 30
+
+# "searxng" keeps searches local — see README. "duckduckgo" needs nothing set up
+# but sends your query to DuckDuckGo. "none" disables web access entirely.
+search_backend = "searxng"
+searxng_url = "http://localhost:8888"
+
+
+[memory]
+enabled = true
+db_path = "~/.vesti/vesti.db"
+recall_top_k = 6
+min_similarity = 0.35
+
+
+[server]
+# 127.0.0.1 keeps it on this machine. Use "0.0.0.0" to reach it from your phone
+# on the same network — set api_key too if you do.
+host = "127.0.0.1"
+port = 8080
+api_key = ""
+
+
+[telegram]
+# Chat with Vesti from your phone via a Telegram bot. Uses long polling, so no
+# port forwarding. Note: message text travels through Telegram's servers.
+enabled = false
+token = ""
+# Who may use the bot. Leave empty and the first person to message it claims it.
+allowed_users = []
+group_requires_mention = true
