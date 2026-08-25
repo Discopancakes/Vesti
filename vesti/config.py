@@ -11,7 +11,10 @@ import os
 from pathlib import Path
 from typing import Any, Literal
 
-import tomllib
+try:  # tomllib is stdlib from 3.11; tomli is the same parser for 3.10
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - exercised on 3.10 only
+    import tomli as tomllib
 from pydantic import BaseModel, Field
 
 Backend = Literal["ollama", "openai"]
@@ -62,6 +65,7 @@ class ToolSettings(BaseModel):
             "recall",
             "current_time",
             "search_documents",
+            # "delegate",   # hand subtasks to the best model for each
         ]
     )
     max_iterations: int = 8
@@ -70,6 +74,14 @@ class ToolSettings(BaseModel):
     # Filesystem tools are confined to these roots. "~" expands.
     workspace: str = "~/vesti-workspace"
     allow_shell: bool = False
+    # Run code and shell commands inside an isolated namespace when a sandbox
+    # is available (bubblewrap or firejail). "auto" uses one if present,
+    # "require" refuses to run without one, "off" runs directly as you.
+    sandbox: Literal["auto", "require", "off"] = "auto"
+    # Extra paths the sandbox may read. The workspace is always writable.
+    sandbox_readable: list[str] = Field(default_factory=list)
+    # Let sandboxed code reach the network (pip install, API calls).
+    sandbox_network: bool = True
     shell_timeout: int = 30
     python_timeout: int = 30
     # SearXNG is the recommended fully-local search backend.
@@ -177,6 +189,10 @@ class Settings(BaseModel):
     openai_api_key: str = "local"
     persona: str = "grok"
     request_timeout: float = 300.0
+    # Transient failures (server loading a model, a 503 mid-restart) are
+    # retried this many times with exponential backoff. A 404 is not.
+    retry_attempts: int = 3
+    retry_delay: float = 1.0
     # MCP servers to connect to, keyed by name. Each entry is either
     # {command, args, env, cwd} for stdio or {url, headers} for HTTP.
     # Their tools register as "<server>_<tool>" and must still be listed

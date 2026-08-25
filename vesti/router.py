@@ -210,6 +210,15 @@ class Router:
         self.profiles = [p for p in (profile_model(name) for name in names) if p]
         self._loaded = True
 
+    async def ready(self) -> None:
+        """Ensure the installed-model list is loaded before picking.
+
+        `route()` does this itself; callers that use `pick()` directly must ask,
+        or they get the configured default no matter what is installed.
+        """
+        if not self._loaded:
+            await self.refresh()
+
     def pick(self, category: str) -> str | None:
         """Best installed model for a category, or None if nothing fits."""
         overrides = getattr(self.settings.router, "prefer", {}) or {}

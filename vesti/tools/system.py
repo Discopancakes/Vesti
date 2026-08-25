@@ -15,6 +15,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from ..sandbox import SandboxUnavailable, resolve, wrap
 from .base import ToolContext, ToolResult, obj, registry, required
 
 MAX_OUTPUT = 20_000
@@ -43,10 +44,17 @@ async def run_python(ctx: ToolContext, code: str, timeout: int | None = None) ->
         handle.write(code)
         script = Path(handle.name)
     try:
-        result = await _run([sys.executable, "-I", str(script)], cwd=workspace, timeout=limit)
+        argv, sandbox = _sandboxed(
+            ctx, [sys.executable, "-I", str(script)], workspace
+        )
+    except SandboxUnavailable as exc:
+        script.unlink(missing_ok=True)
+        return ToolResult.error(str(exc))
+    try:
+        result = await _run(argv, cwd=workspace, timeout=limit)
     finally:
         script.unlink(missing_ok=True)
-    return _process_result(result, label="python", limit=limit)
+    return _process_result(result, label="python", limit=limit, sandbox=sandbox)
 
 
 @registry.register(
@@ -68,8 +76,12 @@ async def shell(ctx: ToolContext, command: str, timeout: int | None = None) -> T
             "the shell tool is disabled; set tools.allow_shell = true in vesti.toml to enable it"
         )
     limit = int(timeout or ctx.settings.tools.shell_timeout)
-    result = await _run(["/bin/sh", "-c", command], cwd=ctx.workspace, timeout=limit, shell=True)
-    return _process_result(result, label="shell", limit=limit)
+    try:
+        argv, sandbox = _sandboxed(ctx, ["/bin/sh", "-c", command], ctx.workspace)
+    except SandboxUnavailable as exc:
+        return ToolResult.error(str(exc))
+    result = await _run(argv, cwd=ctx.workspace, timeout=limit)
+    return _process_result(result, label="shell", limit=limit, sandbox=sandbox)
 
 
 @registry.register(
@@ -183,8 +195,21 @@ def current_time() -> ToolResult:
     )
 
 
+def _sandboxed(ctx: ToolContext, argv: list[str], workspace: Path) -> tuple[list[str], str]:
+    """Wrap a command for isolation. Returns (argv, the sandbox actually used)."""
+    sandbox = resolve(ctx.settings)
+    wrapped = wrap(
+        argv,
+        sandbox=sandbox,
+        workspace=workspace,
+        readable=ctx.settings.tools.sandbox_readable,
+        network=ctx.settings.tools.sandbox_network,
+    )
+    return wrapped, sandbox.kind
+
+
 async def _run(
-    argv: list[str], *, cwd: Path, timeout: int, shell: bool = False
+    argv: list[str], *, cwd: Path, timeout: int
 ) -> tuple[int, str, str, bool]:
     """Run a subprocess with a hard timeout. Returns (code, stdout, stderr, timed_out)."""
     env = {
@@ -219,7 +244,7 @@ async def _run(
 
 
 def _process_result(
-    result: tuple[int, str, str, bool], *, label: str, limit: int
+    result: tuple[int, str, str, bool], *, label: str, limit: int, sandbox: str = "none"
 ) -> ToolResult:
     code, stdout, stderr, timed_out = result
     parts = []
@@ -235,7 +260,12 @@ def _process_result(
     return ToolResult(
         content=body,
         ok=code == 0 and not timed_out,
-        data={"exit_code": code, "timed_out": timed_out, "tool": label},
+        data={
+            "exit_code": code,
+            "timed_out": timed_out,
+            "tool": label,
+            "sandbox": sandbox,
+        },
     )
 
 

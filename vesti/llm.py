@@ -13,7 +13,9 @@ them. Nothing here talks to a remote provider; the base URLs are yours.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -21,6 +23,8 @@ from typing import Any
 import httpx
 
 from .config import Settings
+
+log = logging.getLogger("vesti.llm")
 
 
 @dataclass
@@ -45,7 +49,43 @@ class Chunk:
 
 
 class BackendError(RuntimeError):
-    """Raised when the local model server is unreachable or unhappy."""
+    """Raised when the local model server is unreachable or unhappy.
+
+    `retryable` marks the failures worth trying again: a connection refused
+    while Ollama loads a 40GB model into VRAM, or a 503 mid-restart. A 404 for
+    a model you never pulled is not one of those, and retrying it just makes
+    you wait three times as long for the same error.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+# Status codes worth a second attempt: the server is there but not ready.
+RETRYABLE_STATUS = {408, 425, 429, 500, 502, 503, 504}
+
+
+async def with_retry(attempt, *, attempts: int, base_delay: float, what: str):
+    """Run `attempt()` with bounded exponential backoff on transient failures."""
+    delay = base_delay
+    last: BackendError | None = None
+    for number in range(1, max(1, attempts) + 1):
+        try:
+            return await attempt()
+        except BackendError as exc:
+            if not exc.retryable or number >= attempts:
+                raise
+            last = exc
+            log.info(
+                "%s failed (attempt %d/%d): %s -- retrying in %.1fs",
+                what, number, attempts, exc, delay,
+            )
+            await asyncio.sleep(delay)
+            delay *= 2
+    if last:
+        raise last
+    raise BackendError(f"{what} failed")
 
 
 class LLMBackend:
@@ -65,7 +105,7 @@ class LLMBackend:
         if self._client is not None and not self._client.is_closed:
             await self._client.aclose()
 
-    async def chat(
+    async def _chat(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -75,10 +115,61 @@ class LLMBackend:
     ) -> AsyncIterator[Chunk]:
         raise NotImplementedError
 
+    async def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        model: str | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        **overrides: Any,
+    ) -> AsyncIterator[Chunk]:
+        """Stream a reply, retrying transient failures.
+
+        A stream can only be retried before it has yielded anything: once the
+        caller has seen tokens, replaying would duplicate them. So a mid-stream
+        failure is raised, and only a failure to get started is retried.
+        """
+        attempts = max(1, self.settings.retry_attempts)
+        delay = self.settings.retry_delay
+        for number in range(1, attempts + 1):
+            started = False
+            try:
+                async for chunk in self._chat(
+                    messages, model=model, tools=tools, **overrides
+                ):
+                    started = True
+                    yield chunk
+                return
+            except BackendError as exc:
+                if started or not exc.retryable or number >= attempts:
+                    raise
+                log.info(
+                    "chat failed before streaming (attempt %d/%d): %s -- retrying in %.1fs",
+                    number, attempts, exc, delay,
+                )
+                await asyncio.sleep(delay)
+                delay *= 2
+
     async def embed(self, texts: Iterable[str], *, model: str | None = None) -> list[list[float]]:
+        return await with_retry(
+            lambda: self._embed(texts, model=model),
+            attempts=self.settings.retry_attempts,
+            base_delay=self.settings.retry_delay,
+            what="embedding",
+        )
+
+    async def _embed(self, texts: Iterable[str], *, model: str | None = None) -> list[list[float]]:
         raise NotImplementedError
 
     async def list_models(self) -> list[str]:
+        return await with_retry(
+            self._list_models,
+            attempts=self.settings.retry_attempts,
+            base_delay=self.settings.retry_delay,
+            what="listing models",
+        )
+
+    async def _list_models(self) -> list[str]:
         raise NotImplementedError
 
     async def health(self) -> dict[str, Any]:
@@ -107,7 +198,7 @@ def _sampling(settings: Settings, overrides: dict[str, Any]) -> dict[str, Any]:
 class OllamaBackend(LLMBackend):
     """Ollama's native API. Best default: it handles model loading for you."""
 
-    async def chat(
+    async def _chat(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -139,7 +230,10 @@ class OllamaBackend(LLMBackend):
             async with self.client.stream("POST", url, json=payload) as response:
                 if response.status_code >= 400:
                     body = (await response.aread()).decode("utf-8", "replace")
-                    raise BackendError(f"Ollama returned {response.status_code}: {body[:500]}")
+                    raise BackendError(
+                        f"Ollama returned {response.status_code}: {body[:500]}",
+                        retryable=response.status_code in RETRYABLE_STATUS,
+                    )
                 async for line in response.aiter_lines():
                     if not line.strip():
                         continue
@@ -171,26 +265,28 @@ class OllamaBackend(LLMBackend):
                         yield Chunk(text=message.get("content", ""), tool_calls=calls)
         except httpx.HTTPError as exc:
             raise BackendError(
-                f"Cannot reach Ollama at {self.settings.ollama_url}. Is `ollama serve` running? ({exc})"
+                f"Cannot reach Ollama at {self.settings.ollama_url}. "
+                f"Is `ollama serve` running? ({exc})",
+                retryable=True,
             ) from exc
 
-    async def embed(self, texts: Iterable[str], *, model: str | None = None) -> list[list[float]]:
+    async def _embed(self, texts: Iterable[str], *, model: str | None = None) -> list[list[float]]:
         url = f"{self.settings.ollama_url.rstrip('/')}/api/embed"
         payload = {"model": model or self.settings.models.embed, "input": list(texts)}
         try:
             response = await self.client.post(url, json=payload)
             response.raise_for_status()
         except httpx.HTTPError as exc:
-            raise BackendError(f"Embedding request failed: {exc}") from exc
+            raise BackendError(f"Embedding request failed: {exc}", retryable=True) from exc
         return response.json().get("embeddings", [])
 
-    async def list_models(self) -> list[str]:
+    async def _list_models(self) -> list[str]:
         url = f"{self.settings.ollama_url.rstrip('/')}/api/tags"
         try:
             response = await self.client.get(url)
             response.raise_for_status()
         except httpx.HTTPError as exc:
-            raise BackendError(f"Cannot list models: {exc}") from exc
+            raise BackendError(f"Cannot list models: {exc}", retryable=True) from exc
         return sorted(item["name"] for item in response.json().get("models", []))
 
     async def health(self) -> dict[str, Any]:
@@ -209,7 +305,7 @@ class OpenAIBackend(LLMBackend):
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.settings.openai_api_key}"}
 
-    async def chat(
+    async def _chat(
         self,
         messages: list[dict[str, Any]],
         *,
@@ -241,7 +337,10 @@ class OpenAIBackend(LLMBackend):
             ) as response:
                 if response.status_code >= 400:
                     body = (await response.aread()).decode("utf-8", "replace")
-                    raise BackendError(f"Server returned {response.status_code}: {body[:500]}")
+                    raise BackendError(
+                        f"Server returned {response.status_code}: {body[:500]}",
+                        retryable=response.status_code in RETRYABLE_STATUS,
+                    )
                 async for line in response.aiter_lines():
                     if not line.startswith("data:"):
                         continue
@@ -274,26 +373,28 @@ class OpenAIBackend(LLMBackend):
             yield Chunk(done=True)
         except httpx.HTTPError as exc:
             raise BackendError(
-                f"Cannot reach {self.settings.openai_base_url}. Is your model server running? ({exc})"
+                f"Cannot reach {self.settings.openai_base_url}. "
+                f"Is your model server running? ({exc})",
+                retryable=True,
             ) from exc
 
-    async def embed(self, texts: Iterable[str], *, model: str | None = None) -> list[list[float]]:
+    async def _embed(self, texts: Iterable[str], *, model: str | None = None) -> list[list[float]]:
         url = f"{self.settings.openai_base_url.rstrip('/')}/embeddings"
         payload = {"model": model or self.settings.models.embed, "input": list(texts)}
         try:
             response = await self.client.post(url, json=payload, headers=self._headers())
             response.raise_for_status()
         except httpx.HTTPError as exc:
-            raise BackendError(f"Embedding request failed: {exc}") from exc
+            raise BackendError(f"Embedding request failed: {exc}", retryable=True) from exc
         return [item["embedding"] for item in response.json().get("data", [])]
 
-    async def list_models(self) -> list[str]:
+    async def _list_models(self) -> list[str]:
         url = f"{self.settings.openai_base_url.rstrip('/')}/models"
         try:
             response = await self.client.get(url, headers=self._headers())
             response.raise_for_status()
         except httpx.HTTPError as exc:
-            raise BackendError(f"Cannot list models: {exc}") from exc
+            raise BackendError(f"Cannot list models: {exc}", retryable=True) from exc
         return sorted(item["id"] for item in response.json().get("data", []))
 
     async def health(self) -> dict[str, Any]:

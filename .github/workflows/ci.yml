@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A second push to the same branch supersedes the first; don't burn minutes
+# finishing a run nobody will look at.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # The sandbox tests exercise real isolation when bubblewrap is present,
+      # and skip when it is not. Install it so they actually run.
+      - name: Install bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+
+      - name: Tests
+        run: pytest -q
+        # No model server here: the suite mocks it, and a test that needs one
+        # would be a bug in the test.
+        env:
+          VESTI_MEMORY__DB_PATH: ${{ runner.temp }}/vesti-ci.db
+          VESTI_TOOLS__WORKSPACE: ${{ runner.temp }}/vesti-ci-workspace
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install ruff
+      - run: ruff check vesti/ tests/ scripts/
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # The web client has no build step, so a syntax check is the whole gate.
+      - name: Check client syntax
+        run: |
+          node --check vesti/web/app.js
+          node --check vesti/web/sw.js
+          python3 -c "import json; json.load(open('vesti/web/manifest.webmanifest'))"

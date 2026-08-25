@@ -24,6 +24,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from .budget import fit
 from .config import Settings
 from .llm import BackendError, LLMBackend, ToolCall
 from .memory import MemoryManager, Store
@@ -115,6 +116,7 @@ class Agent:
         persona: str | None = None,
         model: str | None = None,
         use_tools: bool = True,
+        depth: int = 0,
     ) -> AsyncIterator[Event]:
         """Run one full turn, streaming events as they happen."""
         persona_obj = get_persona(persona or self.settings.persona)
@@ -167,7 +169,9 @@ class Agent:
             )
 
         plan = None
-        if tools and self.planner.should_plan(user_text, has_images=bool(images)):
+        if depth == 0 and tools and self.planner.should_plan(
+            user_text, has_images=bool(images)
+        ):
             plan = await self.planner.plan(user_text, model=model)
             if plan:
                 yield Event("plan", "\n".join(plan.steps), data={"steps": plan.steps})
@@ -202,6 +206,8 @@ class Agent:
             memory=self.memory,
             backend=self.backend,
             documents=self.documents,
+            agent=self,
+            depth=depth,
         )
         schemas = [tool.schema() for tool in tools] if mode == "native" else None
         history = self.store.get_messages(
@@ -229,7 +235,8 @@ class Agent:
             # letting it stand.
             rounds = 0
             while (
-                self.settings.agent.verify
+                depth == 0  # a sub-agent's work is checked by its caller
+                and self.settings.agent.verify
                 and not failed  # a turn that already errored is not worth re-checking
                 and (plan or used)
                 and rounds < self.settings.agent.max_verify_rounds
@@ -291,8 +298,27 @@ class Agent:
             stream = StreamFilter()
             native_calls: list[ToolCall] = []
 
+            # Tool results accumulate across iterations, so fit the prompt
+            # before every request rather than once per turn.
+            sending, report = fit(
+                messages,
+                num_ctx=self.settings.sampling.num_ctx,
+                reserve_output=self.settings.sampling.max_tokens,
+            )
+            if report.changed:
+                yield Event(
+                    "trimmed",
+                    "trimmed to fit the context window",
+                    data={
+                        "tools_shortened": report.trimmed_tools,
+                        "messages_dropped": report.dropped_messages,
+                        "tokens_before": report.before,
+                        "tokens_after": report.after,
+                    },
+                )
+
             async for chunk in self.backend.chat(
-                messages, model=model, tools=schemas, temperature=persona.temperature
+                sending, model=model, tools=schemas, temperature=persona.temperature
             ):
                 if chunk.text:
                     # Every path runs through the filter: even native-tool models
@@ -383,6 +409,41 @@ class Agent:
             f"Stopped after {self.settings.tools.max_iterations} tool rounds without "
             "reaching an answer. Raise tools.max_iterations if that was real work.",
         )
+
+    async def run_subtask(
+        self, task: str, *, kind: str = "general", depth: int = 1
+    ) -> dict[str, Any]:
+        """Run one self-contained subtask on the model best suited to it.
+
+        Deliberately not part of the parent conversation: the sub-agent gets a
+        fresh scratch conversation, so a long research detour costs the parent
+        only the paragraph it returns. The scratch conversation is deleted
+        afterwards rather than cluttering the sidebar.
+        """
+        await self.router.ready()
+        model = self.router.pick(kind) or self.settings.models.chat
+        conversation_id = self.store.create_conversation(
+            title=f"subtask: {task[:50]}", persona=self.settings.persona
+        )
+        text: list[str] = []
+        used: list[str] = []
+        try:
+            async for event in self.respond(
+                conversation_id,
+                task,
+                model=model,
+                # A sub-agent does not plan or self-verify: it is already one
+                # step of someone else's plan, and the parent checks the result.
+                persona="assistant",
+                depth=depth,
+            ):
+                if event.type == "token":
+                    text.append(event.text)
+                elif event.type == "tool_start":
+                    used.append(event.text)
+        finally:
+            self.store.delete_conversation(conversation_id)
+        return {"text": "".join(text).strip(), "model": model, "tools_used": used}
 
     async def _run_tool(self, call: ToolCall, ctx: ToolContext) -> Any:
         from .tools.base import ToolResult

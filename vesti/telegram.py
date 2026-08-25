@@ -26,6 +26,7 @@ from .memory import MemoryManager, Store
 from .notify import Notifier
 from .persona import PERSONAS
 from .rag import DocumentIndex
+from .schedule import ScheduleError, Scheduler
 from .tasks import TaskRunner, wants_background
 
 log = logging.getLogger("vesti.telegram")
@@ -42,7 +43,7 @@ HELP = (
     "/tools — what I can do\n"
     "/memories — what I've remembered about you\n"
     "/forget <i>id</i> — delete a memory\n"
-    "/tasks — background work\n/cancel <i>id</i> — stop a background task\n/status — model and backend health\n"
+    "/tasks — background work\n/every <i>spec</i> | <i>prompt</i> — recurring work\n/schedules — what is scheduled\n/unschedule <i>id</i> — remove one\n/cancel <i>id</i> — stop a background task\n/status — model and backend health\n"
     "/help — this message"
 )
 
@@ -62,6 +63,7 @@ class TelegramBridge:
         self.notifier.telegram_send = self._send_task_result
         self.tasks = TaskRunner(settings, self.store, self.agent)
         self.tasks.subscribe(self.notifier.task_finished)
+        self.scheduler = Scheduler(settings, self.store, self.tasks)
         self.client = httpx.AsyncClient(timeout=70.0)
         self.offset = 0
         self.me: dict[str, Any] = {}
@@ -112,6 +114,7 @@ class TelegramBridge:
             return 1
 
         await self.tasks.start()
+        await self.scheduler.start()
         print(f"Telegram bridge live as @{self.me.get('username')}. Ctrl-C to stop.")
         if not self.settings.telegram.allowed_users:
             print("No allowed_users set — the first person to message the bot claims it.")
@@ -134,6 +137,7 @@ class TelegramBridge:
         except (KeyboardInterrupt, asyncio.CancelledError):
             print("\nstopped")
         finally:
+            await self.scheduler.stop()
             await self.tasks.stop()
             await self.client.aclose()
             await self.backend.aclose()
@@ -319,6 +323,54 @@ class TelegramBridge:
         elif command == "cancel" and argument:
             ok = self.tasks.cancel(argument)
             await self.send(chat_id, "Cancelled." if ok else "Nothing to cancel.")
+        elif command == "every":
+            # /every weekdays at 8am | summarise my notes
+            spec, _, prompt = argument.partition("|")
+            if not spec.strip() or not prompt.strip():
+                await self.send(
+                    chat_id,
+                    "Usage: <code>/every weekdays at 8am | summarise my notes</code>\n"
+                    "Also accepts <code>every 30m</code> or cron.",
+                )
+            else:
+                try:
+                    created = self.scheduler.add(
+                        prompt.strip(),
+                        spec.strip(),
+                        persona=self.personas.get(chat_id, ""),
+                        origin=f"telegram:{chat_id}",
+                    )
+                except ScheduleError as exc:
+                    await self.send(chat_id, f"Couldn't read that schedule: {html.escape(str(exc))}")
+                else:
+                    await self.send(
+                        chat_id,
+                        f"Scheduled <b>{html.escape(created['description'])}</b>\n"
+                        f"Next run {created['next_run_at']}\n"
+                        f"<code>{created['id']}</code>",
+                    )
+        elif command == "schedules":
+            from .schedule import parse as parse_spec
+
+            rows = self.store.list_schedules()
+            if not rows:
+                await self.send(chat_id, "No schedules. Try <code>/every</code>.")
+            else:
+                lines = []
+                for row in rows:
+                    try:
+                        description = parse_spec(row["spec"]).describe()
+                    except ScheduleError:
+                        description = "unparseable"
+                    mark = "" if row["enabled"] else "(paused) "
+                    lines.append(
+                        f"• <code>{row['id']}</code> {mark}{html.escape(description)}\n"
+                        f"  {html.escape(row['prompt'][:70])}"
+                    )
+                await self.send(chat_id, "<b>Schedules</b>\n" + "\n".join(lines))
+        elif command == "unschedule" and argument:
+            ok = self.store.delete_schedule(argument.strip())
+            await self.send(chat_id, "Removed." if ok else "No such schedule.")
         elif command == "status":
             health = await self.backend.health()
             state = "up" if health.get("ok") else f"down — {health.get('error', '')}"

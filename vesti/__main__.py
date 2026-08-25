@@ -52,6 +52,14 @@ def main(argv: list[str] | None = None) -> int:
     index.add_argument("--force", action="store_true", help="re-read every file")
     index.add_argument("--search", default=None, metavar="QUERY")
 
+    every = sub.add_parser("every", help="manage recurring work")
+    every.add_argument("spec", nargs="?", help='e.g. "weekdays at 8am", "every 30m"')
+    every.add_argument("prompt", nargs="?", help="what to do each time")
+    every.add_argument("--list", action="store_true")
+    every.add_argument("--remove", default=None, metavar="ID")
+    every.add_argument("--pause", default=None, metavar="ID")
+    every.add_argument("--resume", default=None, metavar="ID")
+
     push = sub.add_parser("push", help="web push notifications")
     push_sub = push.add_subparsers(dest="push_command")
     push_sub.add_parser("keys", help="generate a VAPID keypair for vesti.toml")
@@ -127,6 +135,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if command == "mcp":
         return asyncio.run(_mcp(settings))
+
+    if command == "every":
+        return _every(settings, args)
 
     if command == "push":
         return _push(settings, args)
@@ -204,6 +215,19 @@ async def _doctor(settings) -> int:
     print(f"tools          {', '.join(t.name for t in registry.enabled(settings)) or 'none'}")
     if not settings.tools.allow_shell:
         print("               (shell disabled — set tools.allow_shell = true to enable)")
+
+    from .sandbox import status as sandbox_status
+
+    sandbox = sandbox_status(settings)
+    if sandbox.get("error"):
+        print(f"sandbox        {sandbox['error']}")
+        problems.append("install bubblewrap, or set tools.sandbox = \"auto\"")
+    elif sandbox["active"]:
+        print(f"sandbox        {sandbox['detail']}")
+    else:
+        print("sandbox        none — run_python and shell execute as your user")
+        if settings.tools.allow_shell:
+            print("               (shell is enabled; consider installing bubblewrap)")
 
     from .voice import Voice
 
@@ -349,6 +373,58 @@ def _tasks(settings, args) -> int:
         for row in rows:
             prompt = row["prompt"].replace("\n", " ")[:58]
             print(f"{row['id']}  {row['status']:<10} {prompt}")
+        return 0
+    finally:
+        store.close()
+
+
+def _every(settings, args) -> int:
+    from .memory import Store
+    from .schedule import ScheduleError, Scheduler, parse
+
+    store = Store(settings.db_path)
+    try:
+        if args.remove:
+            print("Removed." if store.delete_schedule(args.remove) else "No such schedule.")
+            return 0
+        for flag, enabled in ((args.pause, False), (args.resume, True)):
+            if flag:
+                ok = store.set_schedule_enabled(flag, enabled)
+                print(("Paused." if not enabled else "Resumed.") if ok else "No such schedule.")
+                return 0 if ok else 1
+
+        if args.list or not args.spec:
+            rows = store.list_schedules()
+            if not rows:
+                print("No schedules.\n")
+                print('  vesti every "weekdays at 8am" "summarise anything new in my notes"')
+                return 0
+            for row in rows:
+                try:
+                    description = parse(row["spec"]).describe()
+                except ScheduleError:
+                    description = "unparseable"
+                state = "" if row["enabled"] else "  (paused)"
+                print(f"{row['id']}  {description}{state}")
+                print(f"            {row['prompt'][:66]}")
+            return 0
+
+        if not args.prompt:
+            print('give it something to do, e.g.\n'
+                  '  vesti every "every 2 hours" "check the build and tell me if it broke"',
+                  file=sys.stderr)
+            return 1
+
+        # The scheduler only needs the queue to fire; adding does not.
+        scheduler = Scheduler(settings, store, tasks=None)
+        try:
+            created = scheduler.add(args.prompt, args.spec, origin="cli")
+        except ScheduleError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(f"Scheduled {created['description']}  (next: {created['next_run_at']})")
+        print(f"  {created['id']}")
+        print("\nRuns when `vesti serve` or `vesti telegram` is running.")
         return 0
     finally:
         store.close()

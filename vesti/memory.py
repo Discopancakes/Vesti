@@ -113,6 +113,21 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
 
+CREATE TABLE IF NOT EXISTS schedules (
+    id           TEXT PRIMARY KEY,
+    name         TEXT NOT NULL DEFAULT '',
+    prompt       TEXT NOT NULL,
+    spec         TEXT NOT NULL,
+    persona      TEXT NOT NULL DEFAULT '',
+    origin       TEXT NOT NULL DEFAULT '',
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    created_at   REAL NOT NULL,
+    next_run_at  REAL NOT NULL,
+    last_run_at  REAL,
+    runs         INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_schedules_due ON schedules(enabled, next_run_at);
+
 CREATE TABLE IF NOT EXISTS push_subscriptions (
     endpoint    TEXT PRIMARY KEY,
     keys        TEXT NOT NULL,
@@ -644,6 +659,69 @@ class Store:
         )
         self.db.commit()
         return cursor.rowcount
+
+    # ---- schedules -------------------------------------------------------
+
+    def create_schedule(
+        self,
+        prompt: str,
+        spec: str,
+        next_run_at: float,
+        *,
+        name: str = "",
+        persona: str = "",
+        origin: str = "",
+    ) -> str:
+        schedule_id = uuid.uuid4().hex[:12]
+        self.db.execute(
+            "INSERT INTO schedules "
+            "(id, name, prompt, spec, persona, origin, created_at, next_run_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (schedule_id, name, prompt, spec, persona, origin, time.time(), next_run_at),
+        )
+        self.db.commit()
+        return schedule_id
+
+    def due_schedules(self, now: float) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT * FROM schedules WHERE enabled = 1 AND next_run_at <= ? "
+            "ORDER BY next_run_at",
+            (now,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_schedule_run(self, schedule_id: str, next_run_at: float, when: float) -> None:
+        self.db.execute(
+            "UPDATE schedules SET last_run_at = ?, next_run_at = ?, runs = runs + 1 "
+            "WHERE id = ?",
+            (when, next_run_at, schedule_id),
+        )
+        self.db.commit()
+
+    def list_schedules(self) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT * FROM schedules ORDER BY next_run_at"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_schedule(self, schedule_id: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT * FROM schedules WHERE id = ?", (schedule_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def set_schedule_enabled(self, schedule_id: str, enabled: bool) -> bool:
+        cursor = self.db.execute(
+            "UPDATE schedules SET enabled = ? WHERE id = ?",
+            (1 if enabled else 0, schedule_id),
+        )
+        self.db.commit()
+        return cursor.rowcount > 0
+
+    def delete_schedule(self, schedule_id: str) -> bool:
+        cursor = self.db.execute("DELETE FROM schedules WHERE id = ?", (schedule_id,))
+        self.db.commit()
+        return cursor.rowcount > 0
 
     # ---- web push subscriptions ------------------------------------------
 

@@ -67,6 +67,15 @@ allow_shell = false
 shell_timeout = 30
 python_timeout = 30
 
+# Isolate code execution when bubblewrap or firejail is available.
+#   "auto"    use a sandbox if one is installed (default)
+#   "require" refuse to run code when none is available
+#   "off"     run directly as your user
+# Install one with: sudo apt install bubblewrap
+sandbox = "auto"
+sandbox_network = true            # let sandboxed code reach the internet
+sandbox_readable = []             # extra paths it may read, e.g. ["~/reference"]
+
 # "searxng" keeps searches local — see README. "duckduckgo" needs nothing set up
 # but sends your query to DuckDuckGo. "none" disables web access entirely.
 search_backend = "searxng"
@@ -144,3 +153,4 @@ contact = "you@example.com"
 #
 # [mcp.remote]
 # url = "http://localhost:3000/mcp"
+

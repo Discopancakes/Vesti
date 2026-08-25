@@ -29,6 +29,8 @@ from .persona import PERSONAS
 from .plugins import load_plugins
 from .rag import DocumentIndex
 from .router import Router
+from .sandbox import status as sandbox_status
+from .schedule import ScheduleError, Scheduler
 from .tasks import TaskRunner, wants_background
 from .tools import registry
 from .voice import Voice, VoiceUnavailable
@@ -57,6 +59,7 @@ class State:
     documents: DocumentIndex
     agent: Agent
     tasks: TaskRunner
+    scheduler: Scheduler
     notifier: Notifier
     mcp: MCPManager
 
@@ -88,6 +91,8 @@ async def lifespan(app: FastAPI):
     state.tasks = TaskRunner(state.settings, state.store, state.agent)
     state.tasks.subscribe(state.notifier.task_finished)
     await state.tasks.start()
+    state.scheduler = Scheduler(state.settings, state.store, state.tasks)
+    await state.scheduler.start()
 
     # MCP servers register their tools before the first request lands.
     state.mcp = MCPManager(state.settings)
@@ -108,6 +113,7 @@ async def lifespan(app: FastAPI):
     if state.settings.rag.reindex_on_start and state.documents.enabled:
         asyncio.create_task(_reindex())
     yield
+    await state.scheduler.stop()
     await state.mcp.stop()
     await state.tasks.stop()
     await state.backend.aclose()
@@ -157,12 +163,14 @@ async def health() -> dict[str, Any]:
         "tools": [tool.name for tool in registry.enabled(state.settings)],
         "memory": state.store.stats() if state.settings.memory.enabled else {"enabled": False},
         "voice": state.voice.status(),
+        "sandbox": sandbox_status(state.settings),
         "notify": state.notifier.status(),
         "mcp": state.mcp.status(),
         "documents": state.documents.stats(),
         "tasks": {
             "queued": len(state.store.list_tasks(status="queued", limit=200)),
             "running": len(state.store.list_tasks(status="running", limit=200)),
+            "schedules": len(state.store.list_schedules()),
         },
     }
 
@@ -324,6 +332,55 @@ async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
             "X-Accel-Buffering": "no",  # stops nginx from swallowing the stream
         },
     )
+
+
+class ScheduleRequest(BaseModel):
+    prompt: str
+    spec: str
+    name: str | None = None
+    persona: str | None = None
+
+
+@app.post("/api/schedules", dependencies=[Depends(require_key)])
+async def create_schedule(payload: ScheduleRequest) -> dict[str, Any]:
+    """Set up recurring work: 'weekdays at 8am', 'every 30m', or cron."""
+    if not payload.prompt.strip():
+        raise HTTPException(status_code=400, detail="prompt is empty")
+    try:
+        return state.scheduler.add(
+            payload.prompt,
+            payload.spec,
+            name=payload.name or "",
+            persona=payload.persona or "",
+            origin="web",
+        )
+    except ScheduleError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/schedules", dependencies=[Depends(require_key)])
+async def list_schedules() -> list[dict[str, Any]]:
+    from .schedule import parse
+
+    rows = state.store.list_schedules()
+    for row in rows:
+        try:
+            row["description"] = parse(row["spec"]).describe()
+        except ScheduleError:
+            row["description"] = "unparseable"
+    return rows
+
+
+@app.patch("/api/schedules/{schedule_id}", dependencies=[Depends(require_key)])
+async def toggle_schedule(schedule_id: str, enabled: bool) -> dict[str, bool]:
+    if not state.store.set_schedule_enabled(schedule_id, enabled):
+        raise HTTPException(status_code=404, detail="no such schedule")
+    return {"enabled": enabled}
+
+
+@app.delete("/api/schedules/{schedule_id}", dependencies=[Depends(require_key)])
+async def delete_schedule(schedule_id: str) -> dict[str, bool]:
+    return {"deleted": state.store.delete_schedule(schedule_id)}
 
 
 class FeedbackRequest(BaseModel):

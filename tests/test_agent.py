@@ -550,3 +550,48 @@ async def test_no_verification_after_a_turn_that_errored(settings, store):
 
     assert any(e.type == "error" for e in events)
     assert not [e for e in events if e.type == "verify"]
+
+
+# ---- context budget -----------------------------------------------------
+
+
+async def test_an_enormous_tool_result_does_not_evict_the_question(settings, store):
+    """The failure this guards: the model answers having lost what was asked."""
+    settings.sampling.num_ctx = 2048
+    settings.sampling.max_tokens = 256
+
+    from vesti.tools.base import ToolResult
+
+    async def flood(agent, call, ctx):
+        return ToolResult(content="RESULT_HEAD" + "x" * 300_000 + "RESULT_TAIL")
+
+    call = ToolCall(name="current_time", arguments={}, id="c1")
+    agent, backend = build(
+        settings,
+        store,
+        [[Chunk(tool_calls=[call], done=True)], [Chunk(text="done", done=True)]],
+    )
+    import pytest as _pytest
+
+    _pytest.MonkeyPatch().setattr(Agent, "_run_tool", flood)
+
+    cid = store.create_conversation()
+    events = await collect(agent, cid, "THE_QUESTION")
+
+    # The second request still carries the system prompt and the question.
+    second = backend.seen[1]["messages"]
+    assert second[0]["role"] == "system"
+    assert any("THE_QUESTION" in str(m.get("content", "")) for m in second)
+
+    # And the flood was shortened rather than sent whole.
+    flooded = [m for m in second if "RESULT_HEAD" in str(m.get("content", ""))]
+    assert flooded and len(flooded[0]["content"]) < 100_000
+    assert any(e.type == "trimmed" for e in events)
+
+
+async def test_a_normal_turn_is_not_trimmed(settings, store):
+    settings.sampling.num_ctx = 16384
+    agent, _ = build(settings, store, [[Chunk(text="fine", done=True)]])
+    cid = store.create_conversation()
+    events = await collect(agent, cid, "what is 2+2")
+    assert not [e for e in events if e.type == "trimmed"]

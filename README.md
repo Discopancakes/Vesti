@@ -10,6 +10,8 @@ machine, your data. No API keys, no subscription, no telemetry.
 - **Picks the best model per task** — code goes to a coder model, maths to a reasoning
   model, images to a vision model, "hey" to something small and instant.
 - **Works while you're away** — hand it a long job, get a notification when it lands.
+- **Starts on its own** — recurring schedules, so it can brief you every morning
+  without being asked.
 - **Plans and checks itself** — decomposes multi-step work, then verifies the answer
   against what you actually asked before returning it.
 - **Tools** — web search, Python execution, file read/write, shell, long-term memory,
@@ -20,6 +22,8 @@ machine, your data. No API keys, no subscription, no telemetry.
   conversations compact instead of losing their beginning.
 - **Extensible without limit** — drop a `.py` file in the plugins directory and it has a
   new capability.
+- **Sandboxed when it matters** — model-written code runs isolated when bubblewrap or
+  firejail is installed.
 
 ---
 
@@ -199,6 +203,30 @@ Then open **Tasks → Notify me when tasks finish** in the app.
 
 ---
 
+## Recurring work
+
+Schedules make it proactive rather than only reactive:
+
+```bash
+vesti every "weekdays at 8am" "summarise anything new in my notes"
+vesti every "every 2 hours"   "check the build and tell me if it broke"
+vesti every "0 9 * * 1"       "what's on this week?"
+vesti every --list
+vesti every --pause <id> / --resume <id> / --remove <id>
+```
+
+It accepts plain phrasing (`every 30m`, `daily at 8am`, `weekdays at 09:00`,
+`mondays at 6pm`) as well as cron, because writing `0 8 * * 1-5` from memory is a small
+tax on something you should be able to just ask for.
+
+A scheduled run is an ordinary background task — same tools, same notification, same
+place in the task list. In Telegram: `/every weekdays at 8am | summarise my notes`.
+
+Schedules fire while `vesti serve` or `vesti telegram` is running. Times are local: "8am"
+means 8am where you are.
+
+---
+
 ## Planning and self-checking
 
 A local model will cheerfully declare success on work it only half did. Two things push
@@ -219,6 +247,27 @@ max_verify_rounds = 1
 
 Independent tool calls in one turn run concurrently, so three searches take as long as
 the slowest rather than the sum.
+
+**Delegation.** Routing picks one model per turn, but a request like "read this stack
+trace, write the fix, then explain it" has three different shapes in it. Enable the
+`delegate` tool and the model can hand one subtask to whichever model suits it, getting
+back just the result — so a long research detour costs the parent a paragraph rather
+than twenty tool calls.
+
+```toml
+[tools]
+enabled = [..., "delegate"]
+```
+
+**Context budget.** Tool output is measured against `num_ctx` before every request. Past
+the limit, servers silently drop the *start* of the prompt — the system prompt and your
+actual question — and answer confidently having forgotten what was asked. Instead, the
+oldest and largest tool results are shortened from the middle first, then the oldest
+turns; the system prompt and your most recent question are never sacrificed.
+
+**Retries.** A connection refused while Ollama loads a 40GB model into VRAM is retried
+with backoff. A 404 for a model you never pulled is not — that just makes you wait
+three times as long for the same error.
 
 ---
 
@@ -314,6 +363,28 @@ path traversal is refused. Python and shell run with a wall-clock timeout. The s
 tool stays off until you set `allow_shell = true` — it's your machine, but that should
 be a decision rather than a default.
 
+### Sandboxing
+
+`run_python` and `shell` execute whatever the model wrote, as you. When bubblewrap or
+firejail is installed, that happens inside an isolated namespace instead: the workspace
+stays writable, the rest of your filesystem is hidden, and a fresh PID namespace means a
+runaway process can't see or signal anything else.
+
+```bash
+sudo apt install bubblewrap
+```
+
+```toml
+[tools]
+sandbox = "auto"          # use one if installed (default) | "require" | "off"
+sandbox_network = true    # let sandboxed code reach the internet
+sandbox_readable = []     # extra paths it may read
+```
+
+`auto` degrades to running directly when nothing is installed, and says so in
+`vesti doctor` — silently running unsandboxed while implying isolation would be worse
+than not offering it. Use `require` to refuse instead.
+
 ### Fully local search
 
 Web search defaults to [SearXNG](https://docs.searxng.org/), which you run yourself so
@@ -401,6 +472,7 @@ vesti telegram                 # Telegram bridge
 vesti doctor                   # check the setup, report what's missing
 vesti models                   # installed models and routing
 vesti tasks                    # background work
+vesti every "weekdays at 8am" "..."   # recurring work
 vesti index                    # index your documents
 vesti mcp                      # connected MCP servers and their tools
 vesti push keys                # generate web-push keys
@@ -434,10 +506,12 @@ VESTI_MODELS__CHAT=llama3.3:70b VESTI_SERVER__PORT=9000 vesti serve
 
 ```bash
 ./.venv/bin/pip install -e ".[dev]"
-./.venv/bin/pytest              # 298 tests, no model server required
+./.venv/bin/pytest              # 388 tests, no model server required
 ```
 
-The test suite mocks the model server, so it runs offline and fast. Layout:
+The test suite mocks the model server, so it runs offline and fast. The sandbox tests
+exercise real isolation when bubblewrap is present and skip when it isn't. CI runs the
+suite on Python 3.10–3.13, plus ruff and a syntax check of the web client. Layout:
 
 | File | Responsibility |
 | --- | --- |
@@ -448,6 +522,9 @@ The test suite mocks the model server, so it runs offline and fast. Layout:
 | `protocol.py` | Tool-call and reasoning-tag parsing for models without native tools |
 | `memory.py` | SQLite: conversations, memory, documents, tasks, feedback |
 | `tasks.py` | The background queue and its worker |
+| `schedule.py` | Recurrence parsing and the scheduler |
+| `budget.py` | Keeping a prompt inside the context window |
+| `sandbox.py` | Isolating model-written code |
 | `notify.py` | Web push and delivery of finished work |
 | `rag.py` | Indexing and searching your own files |
 | `mcp.py` | Model Context Protocol client |

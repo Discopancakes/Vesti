@@ -82,6 +82,9 @@ class ToolContext:
     memory: Any = None
     backend: Any = None
     documents: Any = None
+    # Set for sub-agent delegation; see tools/delegate.py.
+    agent: Any = None
+    depth: int = 0
     # Sources touched during this turn, in the order they were first seen.
     # web_search / fetch_url / search_documents append here so the answer can
     # cite them and the UI can list them.
