@@ -41,11 +41,15 @@ git clone <your-repo> vesti && cd vesti
 via winget, then clones and sets up:
 
 ```powershell
-winget install -e --id Git.Git --silent --accept-package-agreements --accept-source-agreements; winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements; winget install -e --id Ollama.Ollama --silent --accept-package-agreements --accept-source-agreements; $env:Path=[Environment]::GetEnvironmentVariable('Path','Machine')+';'+[Environment]::GetEnvironmentVariable('Path','User'); git clone https://github.com/Discopancakes/Vesti.git $HOME\Vesti; cd $HOME\Vesti; Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; .\scripts\setup.ps1
+winget install -e --id Git.Git --silent --accept-package-agreements --accept-source-agreements; winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements; winget install -e --id Ollama.Ollama --silent --accept-package-agreements --accept-source-agreements; $env:Path=[Environment]::GetEnvironmentVariable('Path','Machine')+';'+[Environment]::GetEnvironmentVariable('Path','User'); git clone https://github.com/Discopancakes/Vesti.git $HOME\Vesti; cd $HOME\Vesti; git checkout claude/local-grok-bot-3v8853; Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; .\scripts\setup.ps1
 ```
 
-The `$env:Path=...` in the middle matters: winget updates PATH for *new* shells, so
-without it the freshly installed Python is invisible to the rest of the line.
+Two load-bearing bits in the middle of that line:
+
+- `$env:Path=...` — winget updates PATH for *new* shells, so without re-reading it the
+  Python it just installed is invisible to the rest of the command.
+- `git checkout ...` — until this branch is merged, `main` is an empty initial commit.
+  Clone without the checkout and you get an empty directory and no setup script.
 
 **Windows** (if you already have the repo)
 
