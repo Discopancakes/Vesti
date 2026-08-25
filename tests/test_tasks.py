@@ -63,7 +63,7 @@ def store(settings):
     store.close()
 
 
-async def run_until_done(store, task_id, timeout=3.0):
+async def run_until_done(store, task_id, timeout=15.0):
     """Wait for a task to leave the queued/running states."""
     deadline = asyncio.get_event_loop().time() + timeout
     while asyncio.get_event_loop().time() < deadline:

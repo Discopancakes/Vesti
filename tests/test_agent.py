@@ -345,14 +345,27 @@ async def test_multiple_tool_calls_in_one_turn_all_run(settings, store):
 
 
 async def test_independent_tool_calls_run_concurrently(settings, store, monkeypatch):
-    """Three slow tools in one turn should take one tool's time, not three."""
+    """Three tools in one turn must be in flight at the same time.
+
+    Asserted by observing overlap directly rather than by timing the turn:
+    elapsed-time assertions are a proxy for concurrency, and on a loaded CI
+    runner a correct implementation can still miss an arbitrary deadline.
+    """
     import asyncio
-    import time
 
     from vesti.tools.base import ToolResult
 
+    in_flight = 0
+    peak = 0
+
     async def slow_tool(agent, call, ctx):
-        await asyncio.sleep(0.2)
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        try:
+            await asyncio.sleep(0.05)
+        finally:
+            in_flight -= 1
         return ToolResult(content=f"done {call.name}")
 
     calls = [ToolCall(name="current_time", arguments={}, id=f"c{i}") for i in range(3)]
@@ -364,11 +377,9 @@ async def test_independent_tool_calls_run_concurrently(settings, store, monkeypa
     monkeypatch.setattr(Agent, "_run_tool", slow_tool)
 
     cid = store.create_conversation()
-    started = time.monotonic()
     events = await collect(agent, cid, "do three things")
-    elapsed = time.monotonic() - started
 
-    assert elapsed < 0.5, f"tools appear to run sequentially ({elapsed:.2f}s)"
+    assert peak == 3, f"tools ran {peak} at a time; they should overlap"
     assert len([e for e in events if e.type == "tool_end"]) == 3
 
 

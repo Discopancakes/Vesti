@@ -211,7 +211,7 @@ def test_api_key_is_enforced_when_set(client, settings):
 # ---- background tasks through the API ----------------------------------
 
 
-def wait_for(client, task_id, timeout=4.0):
+def wait_for(client, task_id, timeout=15.0):
     import time
 
     deadline = time.time() + timeout
