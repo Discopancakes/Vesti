@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     persona     TEXT NOT NULL DEFAULT 'grok',
     created_at  REAL NOT NULL,
     updated_at  REAL NOT NULL,
-    archived    INTEGER NOT NULL DEFAULT 0
+    archived    INTEGER NOT NULL DEFAULT 0,
+    summary     TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS messages (
@@ -44,7 +45,8 @@ CREATE TABLE IF NOT EXISTS messages (
     tool_call_id     TEXT,
     name             TEXT,
     images           TEXT,
-    created_at       REAL NOT NULL
+    created_at       REAL NOT NULL,
+    compacted        INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, id);
 
@@ -57,6 +59,64 @@ CREATE TABLE IF NOT EXISTS memories (
     created_at  REAL NOT NULL,
     accessed_at REAL NOT NULL,
     hits        INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS feedback (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL DEFAULT '',
+    message_id      INTEGER,
+    rating          TEXT NOT NULL,
+    note            TEXT NOT NULL DEFAULT '',
+    model           TEXT NOT NULL DEFAULT '',
+    category        TEXT NOT NULL DEFAULT '',
+    created_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_feedback_model ON feedback(category, model);
+
+CREATE TABLE IF NOT EXISTS documents (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    path        TEXT NOT NULL,
+    chunk       INTEGER NOT NULL DEFAULT 0,
+    text        TEXT NOT NULL,
+    embedding   BLOB,
+    mtime       REAL NOT NULL DEFAULT 0,
+    indexed_at  REAL NOT NULL,
+    UNIQUE(path, chunk)
+);
+CREATE INDEX IF NOT EXISTS idx_documents_path ON documents(path);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+    text, content='documents', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS documents_ai AFTER INSERT ON documents BEGIN
+    INSERT INTO documents_fts(rowid, text) VALUES (new.id, new.text);
+END;
+CREATE TRIGGER IF NOT EXISTS documents_ad AFTER DELETE ON documents BEGIN
+    INSERT INTO documents_fts(documents_fts, rowid, text)
+        VALUES('delete', old.id, old.text);
+END;
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id              TEXT PRIMARY KEY,
+    prompt          TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'queued',
+    conversation_id TEXT NOT NULL DEFAULT '',
+    origin          TEXT NOT NULL DEFAULT '',
+    persona         TEXT NOT NULL DEFAULT '',
+    result          TEXT NOT NULL DEFAULT '',
+    error           TEXT NOT NULL DEFAULT '',
+    steps           TEXT NOT NULL DEFAULT '',
+    created_at      REAL NOT NULL,
+    started_at      REAL,
+    finished_at     REAL,
+    notified        INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint    TEXT PRIMARY KEY,
+    keys        TEXT NOT NULL,
+    created_at  REAL NOT NULL
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
@@ -97,7 +157,24 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
         self.db.executescript(SCHEMA)
+        self._migrate()
         self.db.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a database was first created.
+
+        SQLite has no ADD COLUMN IF NOT EXISTS, so check the table info first.
+        Existing rows take the column default, which is what we want.
+        """
+        for table, column, ddl in (
+            ("conversations", "summary", "TEXT NOT NULL DEFAULT ''"),
+            ("messages", "compacted", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            existing = {
+                row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")
+            }
+            if column not in existing:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     def close(self) -> None:
         self.db.close()
@@ -185,24 +262,78 @@ class Store:
         self.db.commit()
         return int(cursor.lastrowid)
 
-    def get_messages(self, conversation_id: str, limit: int | None = None) -> list[dict[str, Any]]:
-        query = "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id"
+    def get_messages(
+        self,
+        conversation_id: str,
+        limit: int | None = None,
+        *,
+        include_compacted: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Messages in chronological order.
+
+        `include_compacted=False` skips messages already folded into the
+        conversation summary -- that is what the agent sends to the model.
+        Transcript replay in the UI still wants everything.
+        """
+        where = "conversation_id = ?"
+        if not include_compacted:
+            where += " AND compacted = 0"
         params: tuple[Any, ...] = (conversation_id,)
+        query = f"SELECT * FROM messages WHERE {where} ORDER BY id"
         if limit:
             # Take the newest `limit` rows, then restore chronological order.
             query = (
-                "SELECT * FROM (SELECT * FROM messages WHERE conversation_id = ? "
+                f"SELECT * FROM (SELECT * FROM messages WHERE {where} "
                 "ORDER BY id DESC LIMIT ?) ORDER BY id"
             )
             params = (conversation_id, limit)
         rows = self.db.execute(query, params).fetchall()
         return [_row_to_message(row) for row in rows]
 
-    def count_messages(self, conversation_id: str) -> int:
+    def count_messages(self, conversation_id: str, *, include_compacted: bool = True) -> int:
+        where = "conversation_id = ?"
+        if not include_compacted:
+            where += " AND compacted = 0"
         row = self.db.execute(
-            "SELECT COUNT(*) AS n FROM messages WHERE conversation_id = ?", (conversation_id,)
+            f"SELECT COUNT(*) AS n FROM messages WHERE {where}", (conversation_id,)
         ).fetchone()
         return int(row["n"])
+
+    # ---- compaction ----------------------------------------------------
+
+    def get_summary(self, conversation_id: str) -> str:
+        row = self.db.execute(
+            "SELECT summary FROM conversations WHERE id = ?", (conversation_id,)
+        ).fetchone()
+        return row["summary"] if row else ""
+
+    def set_summary(self, conversation_id: str, summary: str) -> None:
+        self.db.execute(
+            "UPDATE conversations SET summary = ? WHERE id = ?", (summary, conversation_id)
+        )
+        self.db.commit()
+
+    def pending_compaction(self, conversation_id: str, keep: int) -> list[dict[str, Any]]:
+        """Live messages old enough to fold into the summary, oldest first.
+
+        The most recent `keep` messages are always left alone so the model
+        keeps verbatim access to the immediate conversation.
+        """
+        rows = self.db.execute(
+            "SELECT * FROM messages WHERE conversation_id = ? AND compacted = 0 "
+            "ORDER BY id DESC LIMIT -1 OFFSET ?",
+            (conversation_id, keep),
+        ).fetchall()
+        return [{**_row_to_message(row), "id": row["id"]} for row in reversed(rows)]
+
+    def mark_compacted(self, message_ids: list[int]) -> None:
+        if not message_ids:
+            return
+        self.db.executemany(
+            "UPDATE messages SET compacted = 1 WHERE id = ?",
+            [(message_id,) for message_id in message_ids],
+        )
+        self.db.commit()
 
     # ---- memories ------------------------------------------------------
 
@@ -289,46 +420,17 @@ class Store:
             "SELECT id, text, kind, source, created_at, embedding FROM memories "
             "WHERE embedding IS NOT NULL"
         ).fetchall()
-        if not rows:
-            return []
-        query = np.asarray(embedding, dtype=np.float32)
-        norm = np.linalg.norm(query)
-        if norm == 0:
-            return []
-        query = query / norm
-
-        vectors, keep = [], []
-        for row in rows:
-            vector = _unpack(row["embedding"])
-            if vector.size != query.size:
-                continue  # embedding model changed; skip stale rows
-            vectors.append(vector)
-            keep.append(row)
-        if not vectors:
-            return []
-
-        matrix = np.vstack(vectors)
-        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-        norms[norms == 0] = 1.0
-        scores = (matrix / norms) @ query
-
-        order = np.argsort(-scores)[:limit]
-        results = []
-        for index in order:
-            score = float(scores[index])
-            if score < min_similarity:
-                continue
-            row = keep[index]
-            results.append(
-                Memory(
-                    id=row["id"],
-                    text=row["text"],
-                    kind=row["kind"],
-                    source=row["source"],
-                    created_at=row["created_at"],
-                    score=score,
-                )
+        results = [
+            Memory(
+                id=row["id"],
+                text=row["text"],
+                kind=row["kind"],
+                source=row["source"],
+                created_at=row["created_at"],
+                score=score,
             )
+            for row, score in _rank(rows, embedding, limit, min_similarity)
+        ]
         if results:
             self._touch([memory.id for memory in results])
         return results
@@ -339,6 +441,226 @@ class Store:
             "UPDATE memories SET accessed_at = ?, hits = hits + 1 WHERE id = ?",
             [(now, memory_id) for memory_id in ids],
         )
+        self.db.commit()
+
+    # ---- feedback --------------------------------------------------------
+
+    def add_feedback(
+        self,
+        rating: str,
+        *,
+        conversation_id: str = "",
+        message_id: int | None = None,
+        note: str = "",
+        model: str = "",
+        category: str = "",
+    ) -> int:
+        cursor = self.db.execute(
+            "INSERT INTO feedback "
+            "(conversation_id, message_id, rating, note, model, category, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (conversation_id, message_id, rating, note, model, category, time.time()),
+        )
+        self.db.commit()
+        return int(cursor.lastrowid)
+
+    def model_scores(self) -> dict[tuple[str, str], dict[str, int]]:
+        """Up/down counts per (category, model), for the router to consult."""
+        rows = self.db.execute(
+            "SELECT category, model, rating, COUNT(*) AS n FROM feedback "
+            "WHERE model != '' AND category != '' GROUP BY category, model, rating"
+        ).fetchall()
+        scores: dict[tuple[str, str], dict[str, int]] = {}
+        for row in rows:
+            slot = scores.setdefault((row["category"], row["model"]), {"up": 0, "down": 0})
+            if row["rating"] in slot:
+                slot[row["rating"]] += int(row["n"])
+        return scores
+
+    def feedback_summary(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT * FROM feedback ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    # ---- documents -------------------------------------------------------
+
+    def replace_document(
+        self, path: str, chunks: list[tuple[str, Sequence[float] | None]], mtime: float
+    ) -> int:
+        """Store a file's chunks, replacing whatever was indexed before."""
+        self.db.execute("DELETE FROM documents WHERE path = ?", (path,))
+        now = time.time()
+        self.db.executemany(
+            "INSERT INTO documents (path, chunk, text, embedding, mtime, indexed_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (path, index, text, _pack(embedding), mtime, now)
+                for index, (text, embedding) in enumerate(chunks)
+            ],
+        )
+        self.db.commit()
+        return len(chunks)
+
+    def forget_document(self, path: str) -> None:
+        self.db.execute("DELETE FROM documents WHERE path = ?", (path,))
+        self.db.commit()
+
+    def indexed_files(self) -> dict[str, float]:
+        """Map of indexed path -> the mtime it was indexed at."""
+        rows = self.db.execute(
+            "SELECT path, MAX(mtime) AS mtime FROM documents GROUP BY path"
+        ).fetchall()
+        return {row["path"]: row["mtime"] for row in rows}
+
+    def document_stats(self) -> dict[str, Any]:
+        row = self.db.execute(
+            "SELECT COUNT(*) AS chunks, COUNT(DISTINCT path) AS files, "
+            "SUM(embedding IS NOT NULL) AS embedded FROM documents"
+        ).fetchone()
+        return {
+            "files": int(row["files"] or 0),
+            "chunks": int(row["chunks"] or 0),
+            "embedded": int(row["embedded"] or 0),
+        }
+
+    def search_documents_vector(
+        self, embedding: Sequence[float], limit: int = 6, min_similarity: float = 0.0
+    ) -> list[dict[str, Any]]:
+        rows = self.db.execute(
+            "SELECT id, path, chunk, text, embedding FROM documents "
+            "WHERE embedding IS NOT NULL"
+        ).fetchall()
+        scored = _rank(rows, embedding, limit, min_similarity)
+        return [
+            {"path": row["path"], "chunk": row["chunk"], "text": row["text"], "score": score}
+            for row, score in scored
+        ]
+
+    def search_documents_text(self, query: str, limit: int = 6) -> list[dict[str, Any]]:
+        cleaned = " ".join(
+            f'"{token}"' for token in query.replace('"', " ").split() if len(token) > 1
+        )
+        if not cleaned:
+            return []
+        try:
+            rows = self.db.execute(
+                "SELECT d.path, d.chunk, d.text, bm25(documents_fts) AS rank "
+                "FROM documents_fts JOIN documents d ON d.id = documents_fts.rowid "
+                "WHERE documents_fts MATCH ? ORDER BY rank LIMIT ?",
+                (cleaned, limit),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [
+            {
+                "path": row["path"],
+                "chunk": row["chunk"],
+                "text": row["text"],
+                "score": 1.0 / (1.0 + max(0.0, -row["rank"])),
+            }
+            for row in rows
+        ]
+
+    # ---- background tasks ----------------------------------------------
+
+    def create_task(
+        self,
+        prompt: str,
+        *,
+        conversation_id: str = "",
+        origin: str = "",
+        persona: str = "",
+    ) -> str:
+        task_id = uuid.uuid4().hex[:12]
+        self.db.execute(
+            "INSERT INTO tasks (id, prompt, conversation_id, origin, persona, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (task_id, prompt, conversation_id, origin, persona, time.time()),
+        )
+        self.db.commit()
+        return task_id
+
+    def claim_task(self) -> dict[str, Any] | None:
+        """Take the oldest queued task, atomically."""
+        cursor = self.db.execute(
+            "UPDATE tasks SET status = 'running', started_at = ? WHERE id = ("
+            "  SELECT id FROM tasks WHERE status = 'queued' ORDER BY created_at LIMIT 1"
+            ") RETURNING *",
+            (time.time(),),
+        )
+        row = cursor.fetchone()
+        self.db.commit()
+        return dict(row) if row else None
+
+    def finish_task(
+        self, task_id: str, *, result: str = "", error: str = "", steps: str = ""
+    ) -> None:
+        self.db.execute(
+            "UPDATE tasks SET status = ?, result = ?, error = ?, steps = ?, finished_at = ? "
+            "WHERE id = ?",
+            (
+                "failed" if error else "done",
+                result,
+                error,
+                steps,
+                time.time(),
+                task_id,
+            ),
+        )
+        self.db.commit()
+
+    def cancel_task(self, task_id: str) -> bool:
+        cursor = self.db.execute(
+            "UPDATE tasks SET status = 'cancelled', finished_at = ? "
+            "WHERE id = ? AND status IN ('queued', 'running')",
+            (time.time(), task_id),
+        )
+        self.db.commit()
+        return cursor.rowcount > 0
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        row = self.db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_tasks(self, limit: int = 50, status: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT * FROM tasks"
+        params: tuple[Any, ...] = ()
+        if status:
+            query += " WHERE status = ?"
+            params = (status,)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        rows = self.db.execute(query, (*params, limit)).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_notified(self, task_id: str) -> None:
+        self.db.execute("UPDATE tasks SET notified = 1 WHERE id = ?", (task_id,))
+        self.db.commit()
+
+    def requeue_running(self) -> int:
+        """Return tasks left mid-flight by a crash to the queue on startup."""
+        cursor = self.db.execute(
+            "UPDATE tasks SET status = 'queued', started_at = NULL WHERE status = 'running'"
+        )
+        self.db.commit()
+        return cursor.rowcount
+
+    # ---- web push subscriptions ------------------------------------------
+
+    def add_subscription(self, endpoint: str, keys: dict[str, Any]) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO push_subscriptions (endpoint, keys, created_at) "
+            "VALUES (?, ?, ?)",
+            (endpoint, json.dumps(keys), time.time()),
+        )
+        self.db.commit()
+
+    def list_subscriptions(self) -> list[dict[str, Any]]:
+        rows = self.db.execute("SELECT * FROM push_subscriptions").fetchall()
+        return [{"endpoint": r["endpoint"], "keys": json.loads(r["keys"])} for r in rows]
+
+    def remove_subscription(self, endpoint: str) -> None:
+        self.db.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
         self.db.commit()
 
     def stats(self) -> dict[str, Any]:
@@ -365,6 +687,41 @@ def _row_to_message(row: sqlite3.Row) -> dict[str, Any]:
     if row["images"]:
         message["images"] = json.loads(row["images"])
     return message
+
+
+def _rank(
+    rows: list[sqlite3.Row], embedding: Sequence[float], limit: int, min_similarity: float
+) -> list[tuple[sqlite3.Row, float]]:
+    """Cosine-rank rows carrying an `embedding` blob against a query vector."""
+    if not rows:
+        return []
+    query = np.asarray(embedding, dtype=np.float32)
+    norm = np.linalg.norm(query)
+    if norm == 0:
+        return []
+    query = query / norm
+
+    vectors, keep = [], []
+    for row in rows:
+        vector = _unpack(row["embedding"])
+        if vector.size != query.size:
+            continue  # embedding model changed; skip stale rows
+        vectors.append(vector)
+        keep.append(row)
+    if not vectors:
+        return []
+
+    matrix = np.vstack(vectors)
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    scores = (matrix / norms) @ query
+
+    out = []
+    for index in np.argsort(-scores)[:limit]:
+        score = float(scores[index])
+        if score >= min_similarity:
+            out.append((keep[index], score))
+    return out
 
 
 def _pack(embedding: Sequence[float] | None) -> bytes | None:
@@ -436,6 +793,71 @@ class MemoryManager:
             f"{lines}\n"
             "Use them when relevant. Don't announce that you're consulting memory."
         )
+
+    # ---- compaction ----------------------------------------------------
+
+    async def maybe_compact(self, conversation_id: str, keep: int = 20) -> bool:
+        """Fold old messages into a running summary once a chat gets long.
+
+        Without this, a long conversation silently loses its beginning when the
+        history window slides. Returns True if a compaction happened.
+        """
+        threshold = self.settings.memory.compact_after_messages
+        if threshold <= 0:
+            return False
+        live = self.store.count_messages(conversation_id, include_compacted=False)
+        if live <= threshold:
+            return False
+
+        stale = self.store.pending_compaction(conversation_id, keep=keep)
+        if not stale:
+            return False
+
+        previous = self.store.get_summary(conversation_id)
+        summary = await self._summarize(stale, previous)
+        if not summary:
+            # Summarizing failed (model down). Leave the messages live rather
+            # than dropping them -- a long prompt beats amnesia.
+            return False
+
+        self.store.set_summary(conversation_id, summary)
+        self.store.mark_compacted([message["id"] for message in stale])
+        return True
+
+    async def _summarize(self, messages: list[dict[str, Any]], previous: str) -> str:
+        transcript = "\n".join(
+            f"{message['role']}: {(message.get('content') or '')[:1500]}"
+            for message in messages
+            if message.get("content")
+        )
+        if not transcript.strip():
+            return previous
+        instruction = (
+            "Summarize this conversation excerpt for use as long-term context. "
+            "Keep concrete facts, decisions, names, file paths, numbers and open "
+            "questions. Drop pleasantries. Write compact prose, no preamble."
+        )
+        if previous:
+            instruction += (
+                "\n\nMerge it into the existing summary below, keeping the result "
+                "roughly the same length rather than letting it grow forever."
+                f"\n\nExisting summary:\n{previous}"
+            )
+        try:
+            summary = await self.backend.complete(
+                [
+                    {"role": "system", "content": instruction},
+                    {"role": "user", "content": transcript},
+                ],
+                model=self.settings.models.fast,
+                temperature=0.2,
+                max_tokens=600,
+            )
+        except Exception:
+            return ""
+        from .protocol import parse_response
+
+        return parse_response(summary).text.strip()
 
     async def backfill_embeddings(self, batch: int = 64) -> int:
         """Embed any memories stored while the embedding model was unavailable."""

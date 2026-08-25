@@ -5,7 +5,7 @@ Importing this package registers every built-in tool. Plugins import from here::
     from vesti.tools import ToolContext, ToolResult, obj, registry, required
 """
 
-from . import memory_tools, system, web  # noqa: F401  (imported for side effects)
+from . import documents, memory_tools, system, web  # noqa: F401  (side effects)
 from .base import (
     Tool,
     ToolContext,

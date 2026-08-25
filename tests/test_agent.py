@@ -339,3 +339,214 @@ async def test_multiple_tool_calls_in_one_turn_all_run(settings, store):
     events = await collect(agent, cid, "check things")
     started = [e.text for e in events if e.type == "tool_start"]
     assert started == ["current_time", "list_dir"]
+
+
+# ---- parallel tool execution -------------------------------------------
+
+
+async def test_independent_tool_calls_run_concurrently(settings, store, monkeypatch):
+    """Three slow tools in one turn should take one tool's time, not three."""
+    import asyncio
+    import time
+
+    from vesti.tools.base import ToolResult
+
+    async def slow_tool(agent, call, ctx):
+        await asyncio.sleep(0.2)
+        return ToolResult(content=f"done {call.name}")
+
+    calls = [ToolCall(name="current_time", arguments={}, id=f"c{i}") for i in range(3)]
+    agent, _ = build(
+        settings,
+        store,
+        [[Chunk(tool_calls=calls, done=True)], [Chunk(text="all done", done=True)]],
+    )
+    monkeypatch.setattr(Agent, "_run_tool", slow_tool)
+
+    cid = store.create_conversation()
+    started = time.monotonic()
+    events = await collect(agent, cid, "do three things")
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.5, f"tools appear to run sequentially ({elapsed:.2f}s)"
+    assert len([e for e in events if e.type == "tool_end"]) == 3
+
+
+async def test_parallel_results_keep_the_models_ordering(settings, store, monkeypatch):
+    """Whichever finishes first, the transcript must follow the call order."""
+    import asyncio
+
+    from vesti.tools.base import ToolResult
+
+    delays = {"a": 0.15, "b": 0.05, "c": 0.10}
+
+    async def timed_tool(agent, call, ctx):
+        await asyncio.sleep(delays[call.arguments["key"]])
+        return ToolResult(content=call.arguments["key"])
+
+    calls = [
+        ToolCall(name="current_time", arguments={"key": key}, id=key) for key in "abc"
+    ]
+    agent, _ = build(
+        settings,
+        store,
+        [[Chunk(tool_calls=calls, done=True)], [Chunk(text="ok", done=True)]],
+    )
+    monkeypatch.setattr(Agent, "_run_tool", timed_tool)
+
+    cid = store.create_conversation()
+    events = await collect(agent, cid, "go")
+    finished = [e.data["preview"] for e in events if e.type == "tool_end"]
+    assert finished == ["a", "b", "c"]
+
+
+async def test_one_failing_tool_does_not_cancel_the_others(settings, store, monkeypatch):
+    from vesti.tools.base import ToolResult
+
+    async def flaky(agent, call, ctx):
+        if call.arguments.get("key") == "b":
+            return ToolResult.error("this one broke")
+        return ToolResult(content="fine")
+
+    calls = [
+        ToolCall(name="current_time", arguments={"key": key}, id=key) for key in "abc"
+    ]
+    agent, _ = build(
+        settings,
+        store,
+        [[Chunk(tool_calls=calls, done=True)], [Chunk(text="ok", done=True)]],
+    )
+    monkeypatch.setattr(Agent, "_run_tool", flaky)
+
+    cid = store.create_conversation()
+    events = await collect(agent, cid, "go")
+    outcomes = [e.data["ok"] for e in events if e.type == "tool_end"]
+    assert outcomes == [True, False, True]
+
+
+# ---- plan / verify ------------------------------------------------------
+
+
+class PlanningBackend(ScriptedBackend):
+    """Scripted chat turns, plus scripted `complete` replies for plan/verify."""
+
+    def __init__(self, turns, completions):
+        super().__init__(turns)
+        self.completions = list(completions)
+        self.completed = []
+
+    async def complete(self, messages, model=None, **kwargs):
+        self.completed.append(messages)
+        return self.completions.pop(0) if self.completions else "A Title"
+
+
+def build_planning(settings, store, turns, completions):
+    backend = PlanningBackend(turns, completions)
+    memory = MemoryManager(store, backend, settings)
+    return Agent(settings, backend, store, memory), backend
+
+
+MULTI = "research the best local models and then write me a comparison table"
+
+
+async def test_a_multi_step_request_gets_a_plan(settings, store):
+    agent, _ = build_planning(
+        settings,
+        store,
+        [[Chunk(text="Here you go.", done=True)]],
+        ["1. search for models\n2. write the table", '{"ok": true}', "A Title"],
+    )
+    cid = store.create_conversation()
+    events = await collect(agent, cid, MULTI)
+
+    plan = [e for e in events if e.type == "plan"]
+    assert plan and plan[0].data["steps"] == ["search for models", "write the table"]
+
+
+async def test_a_simple_question_skips_planning_entirely(settings, store):
+    agent, backend = build_planning(
+        settings, store, [[Chunk(text="4", done=True)]], ["A Title"]
+    )
+    cid = store.create_conversation()
+    events = await collect(agent, cid, "what is 2+2")
+
+    assert not [e for e in events if e.type == "plan"]
+    # Only the title call -- no plan call, and no verify (no tools, no plan).
+    assert len(backend.completed) == 1
+
+
+async def test_a_failed_verification_sends_the_model_back(settings, store):
+    settings.agent.verify = True
+    agent, _ = build_planning(
+        settings,
+        store,
+        [
+            [Chunk(text="Probably around 30 percent.", done=True)],
+            [Chunk(text="Checked: it is 27 percent.", done=True)],
+        ],
+        [
+            "1. look it up\n2. report it",
+            '{"ok": false, "missing": "the figure was never actually looked up"}',
+            '{"ok": true}',
+            "A Title",
+        ],
+    )
+    cid = store.create_conversation()
+    events = await collect(agent, cid, MULTI)
+
+    verify = [e for e in events if e.type == "verify"]
+    assert verify and "never actually looked up" in verify[0].text
+    answer = "".join(e.text for e in events if e.type == "token")
+    assert "27 percent" in answer
+
+
+async def test_verification_respects_the_round_cap(settings, store):
+    """A checker that never passes must not loop forever."""
+    settings.agent.max_verify_rounds = 1
+    agent, _ = build_planning(
+        settings,
+        store,
+        [
+            [Chunk(text="first try", done=True)],
+            [Chunk(text="second try", done=True)],
+        ],
+        [
+            "1. do it",
+            '{"ok": false, "missing": "still wrong"}',
+            '{"ok": false, "missing": "still wrong"}',
+            "A Title",
+        ],
+    )
+    cid = store.create_conversation()
+    events = await collect(agent, cid, MULTI)
+    assert len([e for e in events if e.type == "verify"]) == 1
+
+
+async def test_verification_can_be_switched_off(settings, store):
+    settings.agent.verify = False
+    agent, _ = build_planning(
+        settings,
+        store,
+        [[Chunk(text="done", done=True)]],
+        ["1. step one\n2. step two", "A Title"],
+    )
+    cid = store.create_conversation()
+    events = await collect(agent, cid, MULTI)
+    assert not [e for e in events if e.type == "verify"]
+
+
+async def test_no_verification_after_a_turn_that_errored(settings, store):
+    """A turn that already failed is not worth re-checking."""
+    settings.tools.max_iterations = 1
+    call = ToolCall(name="current_time", arguments={}, id="c1")
+    agent, _ = build_planning(
+        settings,
+        store,
+        [[Chunk(tool_calls=[call], done=True)]],
+        ["1. check the time", '{"ok": false, "missing": "nope"}', "A Title"],
+    )
+    cid = store.create_conversation()
+    events = await collect(agent, cid, MULTI)
+
+    assert any(e.type == "error" for e in events)
+    assert not [e for e in events if e.type == "verify"]

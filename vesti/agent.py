@@ -28,6 +28,7 @@ from .config import Settings
 from .llm import BackendError, LLMBackend, ToolCall
 from .memory import MemoryManager, Store
 from .persona import build_system_prompt, get_persona
+from .planner import Planner
 from .protocol import StreamFilter, hermes_system_block
 from .router import Router
 from .tools import ToolContext, registry
@@ -81,12 +82,16 @@ class Agent:
         store: Store,
         memory: MemoryManager | None = None,
         router: Router | None = None,
+        planner: Planner | None = None,
+        documents: Any = None,
     ):
         self.settings = settings
         self.backend = backend
         self.store = store
         self.memory = memory
         self.router = router or Router(settings, backend)
+        self.planner = planner or Planner(settings, backend)
+        self.documents = documents
 
     # ---- capability detection -----------------------------------------
 
@@ -136,11 +141,20 @@ class Agent:
         mode = self.tool_mode(model) if tools else "none"
 
         memory_block = ""
+        summary = ""
         if self.memory is not None and self.memory.enabled:
             try:
                 memory_block = await self.memory.context_block(user_text)
             except Exception:
                 memory_block = ""  # recall is a bonus, never a blocker
+            try:
+                # Fold older turns into a summary before building the prompt,
+                # so a long conversation loses detail gracefully instead of
+                # losing its beginning outright when the window slides.
+                await self.memory.maybe_compact(conversation_id)
+                summary = self.store.get_summary(conversation_id)
+            except Exception:
+                summary = ""
 
         extra = ""
         if mode == "hermes":
@@ -150,6 +164,29 @@ class Agent:
                 f"- {tool.name}: {tool.description}\n  arguments: "
                 f"{json.dumps(tool.parameters.get('properties', {}))}"
                 for tool in tools
+            )
+
+        plan = None
+        if tools and self.planner.should_plan(user_text, has_images=bool(images)):
+            plan = await self.planner.plan(user_text, model=model)
+            if plan:
+                yield Event("plan", "\n".join(plan.steps), data={"steps": plan.steps})
+                extra = plan.as_prompt() + ("\n\n" + extra if extra else "")
+
+        if tools:
+            extra = (
+                "When a tool result is numbered like [1], cite it inline with that "
+                "same number wherever you use the fact it gave you. Never invent a "
+                "citation number, and never cite something you did not actually read."
+                + ("\n\n" + extra if extra else "")
+            )
+
+        if summary:
+            extra = (
+                "Earlier in this conversation (summarized):\n"
+                f"{summary}\n"
+                "Continue naturally; do not mention that a summary exists."
+                + ("\n\n" + extra if extra else "")
             )
 
         system_prompt = build_system_prompt(
@@ -164,16 +201,68 @@ class Agent:
             conversation_id=conversation_id,
             memory=self.memory,
             backend=self.backend,
+            documents=self.documents,
         )
         schemas = [tool.schema() for tool in tools] if mode == "native" else None
-        history = self.store.get_messages(conversation_id, limit=60)
+        history = self.store.get_messages(
+            conversation_id, limit=60, include_compacted=False
+        )
         messages = [{"role": "system", "content": system_prompt}, *history]
 
+        used: list[str] = []
+        answer = ""
+        failed = False
         try:
             async for event in self._loop(
                 messages, conversation_id, ctx, schemas, model, persona_obj, mode
             ):
+                if event.type == "tool_start":
+                    used.append(event.text)
+                elif event.type == "token":
+                    answer += event.text
+                elif event.type == "error":
+                    failed = True
                 yield event
+
+            # Verification: a local model will happily declare success on work
+            # it only half did, so check the answer against the request before
+            # letting it stand.
+            rounds = 0
+            while (
+                self.settings.agent.verify
+                and not failed  # a turn that already errored is not worth re-checking
+                and (plan or used)
+                and rounds < self.settings.agent.max_verify_rounds
+            ):
+                verdict = await self.planner.verify(
+                    user_text, answer, tools_used=used, model=model
+                )
+                if verdict.ok:
+                    break
+                rounds += 1
+                yield Event("verify", verdict.missing, data={"round": rounds})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "A reviewer checked your answer against the original "
+                            f"request and found: {verdict.missing}\n\n"
+                            "Fix it now. Use your tools if you need to. Reply with the "
+                            "corrected full answer only -- do not mention this note."
+                        ),
+                    }
+                )
+                answer = ""
+                async for event in self._loop(
+                    messages, conversation_id, ctx, schemas, model, persona_obj, mode
+                ):
+                    if event.type == "tool_start":
+                        used.append(event.text)
+                    elif event.type == "token":
+                        answer += event.text
+                    elif event.type == "error":
+                        failed = True
+                    yield event
         except BackendError as exc:
             yield Event("error", str(exc))
             yield Event("done")
@@ -184,6 +273,8 @@ class Agent:
             if title:
                 self.store.rename_conversation(conversation_id, title)
                 yield Event("title", title)
+        if ctx.sources:
+            yield Event("sources", "", data={"sources": ctx.sources})
         yield Event("done")
 
     async def _loop(
@@ -248,9 +339,20 @@ class Agent:
             messages.append(assistant)
             self.store.add_message(conversation_id, assistant)
 
+            # Fan the calls out concurrently -- three searches should take as
+            # long as the slowest, not the sum. Results are consumed in the
+            # model's original order so the transcript stays deterministic.
             for call in calls:
                 yield Event("tool_start", call.name, data={"arguments": call.arguments})
-                result = await self._run_tool(call, ctx)
+            running = [asyncio.create_task(self._run_tool(call, ctx)) for call in calls]
+            try:
+                results = await asyncio.gather(*running)
+            except asyncio.CancelledError:
+                for task in running:
+                    task.cancel()
+                raise
+
+            for call, result in zip(calls, results):
                 yield Event(
                     "tool_end",
                     call.name,

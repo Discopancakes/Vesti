@@ -191,9 +191,11 @@ def classify(text: str, *, has_images: bool = False, tools_used: list[str] | Non
 class Router:
     """Chooses a model per request from what is installed locally."""
 
-    def __init__(self, settings: Any, backend: Any):
+    def __init__(self, settings: Any, backend: Any, store: Any = None):
         self.settings = settings
         self.backend = backend
+        # Optional: lets routing learn from thumbs up/down over time.
+        self.store = store
         self.profiles: list[ModelProfile] = []
         self._loaded = False
 
@@ -232,9 +234,38 @@ class Router:
                 return None
             return min(usable, key=lambda p: (p.params or 999)).name
 
-        ranked = sorted(self.profiles, key=lambda p: p.score_for(category), reverse=True)
+        adjustments = self._feedback_adjustments(category)
+        ranked = sorted(
+            self.profiles,
+            key=lambda p: p.score_for(category) + adjustments.get(p.name, 0.0),
+            reverse=True,
+        )
         best = ranked[0]
         return best.name if best.score_for(category) > 0 else None
+
+    def _feedback_adjustments(self, category: str) -> dict[str, float]:
+        """Nudge scores by how this model has actually performed for you.
+
+        Bounded to +/-1.0 so a couple of votes tilt a close call without
+        overriding a genuine capability gap, and so one bad day for a model
+        cannot exile it permanently.
+        """
+        if self.store is None:
+            return {}
+        try:
+            scores = self.store.model_scores()
+        except Exception:
+            return {}
+        adjustments: dict[str, float] = {}
+        for (seen_category, model), counts in scores.items():
+            if seen_category != category:
+                continue
+            total = counts["up"] + counts["down"]
+            if total < 2:
+                continue  # too little signal to act on
+            ratio = (counts["up"] - counts["down"]) / total
+            adjustments[model] = max(-1.0, min(1.0, ratio))
+        return adjustments
 
     def _installed(self, name: str) -> bool:
         base = name.split(":")[0]

@@ -32,6 +32,7 @@
     <div class="section-label">Conversations</div>
     <div class="conversations" id="conversations"></div>
     <div class="sidebar-footer">
+      <button class="ghost" id="show-tasks">Tasks</button>
       <button class="ghost" id="show-memories">Memory</button>
       <button class="ghost" id="toggle-theme">Theme</button>
       <button class="ghost" id="install" hidden>Install</button>
@@ -75,6 +76,17 @@
     </div>
   </main>
 </div>
+
+<dialog id="task-dialog">
+  <h2>Background tasks</h2>
+  <p class="muted">Work that outlives a single request. Ask for something
+    "in the background" and it lands here.</p>
+  <div id="task-list"></div>
+  <label class="switch push-toggle">
+    <input type="checkbox" id="push-toggle"><span>Notify me when tasks finish</span>
+  </label>
+  <form method="dialog"><button class="ghost">Close</button></form>
+</dialog>
 
 <dialog id="memory-dialog">
   <h2>Long-term memory</h2>

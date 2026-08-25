@@ -23,7 +23,10 @@ from .agent import Agent
 from .config import Settings
 from .llm import build_backend
 from .memory import MemoryManager, Store
+from .notify import Notifier
 from .persona import PERSONAS
+from .rag import DocumentIndex
+from .tasks import TaskRunner, wants_background
 
 log = logging.getLogger("vesti.telegram")
 
@@ -39,7 +42,7 @@ HELP = (
     "/tools — what I can do\n"
     "/memories — what I've remembered about you\n"
     "/forget <i>id</i> — delete a memory\n"
-    "/status — model and backend health\n"
+    "/tasks — background work\n/cancel <i>id</i> — stop a background task\n/status — model and backend health\n"
     "/help — this message"
 )
 
@@ -50,7 +53,15 @@ class TelegramBridge:
         self.store = Store(settings.db_path)
         self.backend = build_backend(settings)
         self.memory = MemoryManager(self.store, self.backend, settings)
-        self.agent = Agent(settings, self.backend, self.store, self.memory)
+        self.documents = DocumentIndex(settings, self.store, self.backend)
+        self.agent = Agent(
+            settings, self.backend, self.store, self.memory,
+            documents=self.documents,
+        )
+        self.notifier = Notifier(settings, self.store)
+        self.notifier.telegram_send = self._send_task_result
+        self.tasks = TaskRunner(settings, self.store, self.agent)
+        self.tasks.subscribe(self.notifier.task_finished)
         self.client = httpx.AsyncClient(timeout=70.0)
         self.offset = 0
         self.me: dict[str, Any] = {}
@@ -100,6 +111,7 @@ class TelegramBridge:
             print("Telegram rejected that token. Check it with @BotFather.")
             return 1
 
+        await self.tasks.start()
         print(f"Telegram bridge live as @{self.me.get('username')}. Ctrl-C to stop.")
         if not self.settings.telegram.allowed_users:
             print("No allowed_users set — the first person to message the bot claims it.")
@@ -122,6 +134,7 @@ class TelegramBridge:
         except (KeyboardInterrupt, asyncio.CancelledError):
             print("\nstopped")
         finally:
+            await self.tasks.stop()
             await self.client.aclose()
             await self.backend.aclose()
             self.store.close()
@@ -199,6 +212,22 @@ class TelegramBridge:
         if not text and images:
             text = "What's in this image?"
 
+        # "research X and report back" should not hold the chat open; queue it
+        # and reply when it lands.
+        if wants_background(text) and not images:
+            task_id = self.tasks.submit(
+                text,
+                conversation_id=self.conversations.get(chat_id, ""),
+                origin=f"telegram:{chat_id}",
+                persona=self.personas.get(chat_id, ""),
+            )
+            await self.send(
+                chat_id,
+                f"On it — working on that in the background.\n"
+                f"<code>{task_id}</code> · /tasks to check on it",
+            )
+            return
+
         if chat_id in self._busy:
             await self.call(
                 "sendMessage", chat_id=chat_id, text="Still working on the last one…"
@@ -273,6 +302,23 @@ class TelegramBridge:
         elif command == "forget" and argument.isdigit():
             self.store.delete_memory(int(argument))
             await self.send(chat_id, f"Forgot {argument}.")
+        elif command == "tasks":
+            rows = self.store.list_tasks(limit=10)
+            if not rows:
+                await self.send(chat_id, "No background tasks.")
+            else:
+                lines = []
+                for row in rows:
+                    mark = {"done": "✅", "failed": "❌", "running": "⏳",
+                            "queued": "•", "cancelled": "🚫"}.get(row["status"], "•")
+                    lines.append(
+                        f"{mark} <code>{row['id']}</code> "
+                        f"{html.escape(row['prompt'][:60])}"
+                    )
+                await self.send(chat_id, "<b>Tasks</b>\n" + "\n".join(lines))
+        elif command == "cancel" and argument:
+            ok = self.tasks.cancel(argument)
+            await self.send(chat_id, "Cancelled." if ok else "Nothing to cancel.")
         elif command == "status":
             health = await self.backend.health()
             state = "up" if health.get("ok") else f"down — {health.get('error', '')}"
@@ -353,6 +399,10 @@ class TelegramBridge:
         rendered = self.render(answer, tools_used)
         for extra in _chunks(rendered[MAX_MESSAGE:]):
             await self.send(chat_id, extra)
+
+    async def _send_task_result(self, chat_id: int, message: str) -> None:
+        """Called by the notifier when a background task finishes."""
+        await self.send(chat_id, to_telegram_html(message))
 
     def render(self, answer: str, tools: list[str]) -> str:
         body = to_telegram_html(answer)

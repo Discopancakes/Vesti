@@ -81,10 +81,23 @@ class ToolContext:
     # Set by the agent; tools like `remember` need it.
     memory: Any = None
     backend: Any = None
+    documents: Any = None
+    # Sources touched during this turn, in the order they were first seen.
+    # web_search / fetch_url / search_documents append here so the answer can
+    # cite them and the UI can list them.
+    sources: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def workspace(self) -> Path:
         return self.settings.workspace_path
+
+    def cite(self, url: str, title: str = "", kind: str = "web") -> int:
+        """Record a source and return its 1-based citation number."""
+        for index, existing in enumerate(self.sources, 1):
+            if existing["url"] == url:
+                return index
+        self.sources.append({"url": url, "title": title or url, "kind": kind})
+        return len(self.sources)
 
     def resolve_path(self, raw: str) -> Path:
         """Confine a user/model supplied path to the workspace.
@@ -135,7 +148,17 @@ class ToolRegistry:
 
     def enabled(self, settings: Settings) -> list[Tool]:
         allowed = set(settings.tools.enabled)
-        tools = [tool for tool in self._tools.values() if tool.name in allowed]
+        # Tools that arrived from an MCP server are opt-in as a group, since
+        # listing every one by hand defeats the point of connecting a server.
+        mcp_prefixes = tuple(f"{name}_" for name in (getattr(settings, "mcp", {}) or {}))
+        allow_mcp = getattr(settings.tools, "allow_mcp", False) and mcp_prefixes
+
+        tools = [
+            tool
+            for tool in self._tools.values()
+            if tool.name in allowed
+            or (allow_mcp and tool.name.startswith(mcp_prefixes))
+        ]
         if not settings.tools.allow_shell:
             tools = [tool for tool in tools if tool.name != "shell"]
         return tools

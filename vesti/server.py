@@ -9,23 +9,29 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from .agent import Agent, Event
 from .config import Settings, get_settings
 from .llm import build_backend
+from .mcp import MCPManager
 from .memory import MemoryManager, Store
+from .notify import Notifier
 from .persona import PERSONAS
 from .plugins import load_plugins
+from .rag import DocumentIndex
 from .router import Router
+from .tasks import TaskRunner, wants_background
 from .tools import registry
+from .voice import Voice, VoiceUnavailable
 
 WEB_DIR = Path(__file__).parent / "web"
 
@@ -47,7 +53,12 @@ class State:
     backend: Any
     memory: MemoryManager
     router: Router
+    voice: Voice
+    documents: DocumentIndex
     agent: Agent
+    tasks: TaskRunner
+    notifier: Notifier
+    mcp: MCPManager
 
 
 state = State()
@@ -59,13 +70,33 @@ async def lifespan(app: FastAPI):
     state.store = Store(state.settings.db_path)
     state.backend = build_backend(state.settings)
     state.memory = MemoryManager(state.store, state.backend, state.settings)
-    state.router = Router(state.settings, state.backend)
+    state.router = Router(state.settings, state.backend, state.store)
+    state.voice = Voice(state.settings)
+    state.documents = DocumentIndex(state.settings, state.store, state.backend)
     state.agent = Agent(
-        state.settings, state.backend, state.store, state.memory, state.router
+        state.settings,
+        state.backend,
+        state.store,
+        state.memory,
+        state.router,
+        documents=state.documents,
     )
 
     # The CLI may have loaded and reported these already; only speak up if
     # this is the first load in the process (e.g. `uvicorn vesti.server:app`).
+    state.notifier = Notifier(state.settings, state.store)
+    state.tasks = TaskRunner(state.settings, state.store, state.agent)
+    state.tasks.subscribe(state.notifier.task_finished)
+    await state.tasks.start()
+
+    # MCP servers register their tools before the first request lands.
+    state.mcp = MCPManager(state.settings)
+    mcp_report = await state.mcp.start()
+    for name, error in mcp_report["failed"].items():
+        print(f"  MCP server {name} unavailable: {error}")
+    if mcp_report["tools"]:
+        print(f"  MCP tools: {', '.join(mcp_report['tools'])}")
+
     report = load_plugins(state.settings)
     if not report.cached:
         for name, error in report.failed.items():
@@ -74,9 +105,26 @@ async def lifespan(app: FastAPI):
             print(f"  plugins added tools: {', '.join(report.new_tools)}")
     # Any memories saved while the embed model was missing get vectors now.
     asyncio.create_task(_backfill())
+    if state.settings.rag.reindex_on_start and state.documents.enabled:
+        asyncio.create_task(_reindex())
     yield
+    await state.mcp.stop()
+    await state.tasks.stop()
     await state.backend.aclose()
     state.store.close()
+
+
+async def _reindex() -> None:
+    """Pick up document changes in the background; never blocks startup."""
+    try:
+        report = await state.documents.reindex()
+        if report.indexed or report.removed:
+            print(
+                f"  documents: indexed {report.indexed} file(s), "
+                f"{report.chunks} chunks, removed {report.removed}"
+            )
+    except Exception:
+        pass
 
 
 async def _backfill() -> None:
@@ -108,6 +156,14 @@ async def health() -> dict[str, Any]:
         "chat_model": state.settings.models.chat,
         "tools": [tool.name for tool in registry.enabled(state.settings)],
         "memory": state.store.stats() if state.settings.memory.enabled else {"enabled": False},
+        "voice": state.voice.status(),
+        "notify": state.notifier.status(),
+        "mcp": state.mcp.status(),
+        "documents": state.documents.stats(),
+        "tasks": {
+            "queued": len(state.store.list_tasks(status="queued", limit=200)),
+            "running": len(state.store.list_tasks(status="running", limit=200)),
+        },
     }
 
 
@@ -182,6 +238,33 @@ async def upload(file: UploadFile) -> dict[str, str]:
     return {"filename": file.filename or "image", "b64": base64.b64encode(raw).decode()}
 
 
+@app.post("/api/transcribe", dependencies=[Depends(require_key)])
+async def transcribe(file: UploadFile) -> dict[str, Any]:
+    """Speech to text, for the microphone button in the web app."""
+    raw = await file.read()
+    if len(raw) > 40_000_000:
+        raise HTTPException(status_code=413, detail="audio too large (40MB max)")
+    suffix = Path(file.filename or "clip.webm").suffix or ".webm"
+    try:
+        result = await state.voice.transcribe(raw, suffix=suffix)
+    except VoiceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return {"text": result.text, "language": result.language, "duration": result.duration}
+
+
+@app.post("/api/speak", dependencies=[Depends(require_key)])
+async def speak(payload: dict) -> Response:
+    """Text to speech, returned as a WAV the browser can play."""
+    text = (payload or {}).get("text", "")
+    if not isinstance(text, str) or not text.strip():
+        raise HTTPException(status_code=400, detail="text is empty")
+    try:
+        audio = await state.voice.speak(text[:4000])
+    except VoiceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return Response(content=audio, media_type="audio/wav")
+
+
 @app.post("/api/chat", dependencies=[Depends(require_key)])
 async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
     if not payload.message.strip() and not payload.images:
@@ -189,6 +272,28 @@ async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
     conversation_id = state.store.ensure_conversation(
         payload.conversation_id, persona=payload.persona or state.settings.persona
     )
+
+    # "research X and report back" should not have to finish inside one
+    # HTTP request; hand it to the queue and answer immediately.
+    if wants_background(payload.message):
+        task_id = state.tasks.submit(
+            payload.message,
+            conversation_id=conversation_id,
+            origin="web",
+            persona=payload.persona or "",
+        )
+
+        async def handoff():
+            yield Event("conversation", conversation_id).to_sse()
+            yield Event("task", task_id, data={"status": "queued"}).to_sse()
+            yield Event(
+                "token",
+                "On it. I'll work on this in the background and let you know "
+                "when it's done.",
+            ).to_sse()
+            yield Event("done").to_sse()
+
+        return StreamingResponse(handoff(), media_type="text/event-stream")
 
     async def stream():
         yield Event("conversation", conversation_id).to_sse()
@@ -219,6 +324,152 @@ async def chat(payload: ChatRequest, request: Request) -> StreamingResponse:
             "X-Accel-Buffering": "no",  # stops nginx from swallowing the stream
         },
     )
+
+
+class FeedbackRequest(BaseModel):
+    rating: str
+    conversation_id: str | None = None
+    note: str | None = None
+    model: str | None = None
+    category: str | None = None
+
+
+@app.post("/api/feedback", dependencies=[Depends(require_key)])
+async def feedback(payload: FeedbackRequest) -> dict[str, Any]:
+    """Thumbs up/down on an answer.
+
+    A downvote with a note is worth more than the vote: the note is kept as a
+    correction in long-term memory, so the same mistake is less likely twice.
+    """
+    if payload.rating not in {"up", "down"}:
+        raise HTTPException(status_code=400, detail="rating must be 'up' or 'down'")
+
+    feedback_id = state.store.add_feedback(
+        payload.rating,
+        conversation_id=payload.conversation_id or "",
+        note=(payload.note or "").strip(),
+        model=payload.model or "",
+        category=payload.category or "",
+    )
+
+    remembered = False
+    note = (payload.note or "").strip()
+    if payload.rating == "down" and note and state.settings.memory.enabled:
+        await state.memory.remember(
+            f"Correction from the user: {note}",
+            kind="fact",
+            source=payload.conversation_id or "feedback",
+        )
+        remembered = True
+    return {"id": feedback_id, "remembered": remembered}
+
+
+@app.get("/api/feedback", dependencies=[Depends(require_key)])
+async def list_feedback(limit: int = 50) -> list[dict[str, Any]]:
+    return state.store.feedback_summary(limit=limit)
+
+
+@app.get("/api/documents", dependencies=[Depends(require_key)])
+async def documents() -> dict[str, Any]:
+    return state.documents.stats()
+
+
+@app.post("/api/documents/reindex", dependencies=[Depends(require_key)])
+async def reindex_documents(force: bool = False) -> dict[str, Any]:
+    if not state.documents.enabled:
+        raise HTTPException(
+            status_code=400,
+            detail="document indexing is off; set rag.enabled and rag.paths in vesti.toml",
+        )
+    report = await state.documents.reindex(force=force)
+    return {
+        "indexed": report.indexed,
+        "skipped": report.skipped,
+        "removed": report.removed,
+        "chunks": report.chunks,
+        "errors": report.errors,
+    }
+
+
+# ---- background tasks --------------------------------------------------
+
+
+class TaskRequest(BaseModel):
+    prompt: str
+    conversation_id: str | None = None
+    persona: str | None = None
+
+
+@app.post("/api/tasks", dependencies=[Depends(require_key)])
+async def create_task(payload: TaskRequest) -> dict[str, Any]:
+    """Queue work that will outlive this request."""
+    if not payload.prompt.strip():
+        raise HTTPException(status_code=400, detail="prompt is empty")
+    task_id = state.tasks.submit(
+        payload.prompt,
+        conversation_id=payload.conversation_id or "",
+        origin="web",
+        persona=payload.persona or "",
+    )
+    return {"id": task_id, "status": "queued"}
+
+
+@app.get("/api/tasks", dependencies=[Depends(require_key)])
+async def list_tasks(status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+    tasks = state.store.list_tasks(limit=limit, status=status)
+    for task in tasks:
+        # Live step trace for anything currently being worked on.
+        task["progress"] = state.tasks.progress.get(task["id"], [])
+    return tasks
+
+
+@app.get("/api/tasks/{task_id}", dependencies=[Depends(require_key)])
+async def get_task(task_id: str) -> dict[str, Any]:
+    task = state.store.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="no such task")
+    task["progress"] = state.tasks.progress.get(task_id, [])
+    if task.get("steps"):
+        try:
+            task["steps"] = json.loads(task["steps"])
+        except json.JSONDecodeError:
+            task["steps"] = []
+    return task
+
+
+@app.delete("/api/tasks/{task_id}", dependencies=[Depends(require_key)])
+async def cancel_task(task_id: str) -> dict[str, bool]:
+    return {"cancelled": state.tasks.cancel(task_id)}
+
+
+# ---- web push ----------------------------------------------------------
+
+
+@app.get("/api/push/key")
+async def push_key() -> dict[str, Any]:
+    """The VAPID public key the browser needs in order to subscribe."""
+    return {
+        "public_key": state.settings.push.public_key,
+        "enabled": state.settings.push.enabled,
+    }
+
+
+@app.post("/api/push/subscribe", dependencies=[Depends(require_key)])
+async def push_subscribe(payload: dict) -> dict[str, bool]:
+    endpoint = (payload or {}).get("endpoint")
+    keys = (payload or {}).get("keys")
+    if not endpoint or not isinstance(keys, dict):
+        raise HTTPException(status_code=400, detail="endpoint and keys are required")
+    state.store.add_subscription(endpoint, keys)
+    return {"subscribed": True}
+
+
+@app.post("/api/push/unsubscribe", dependencies=[Depends(require_key)])
+async def push_unsubscribe(payload: dict) -> dict[str, bool]:
+    endpoint = (payload or {}).get("endpoint", "")
+    if endpoint:
+        state.store.remove_subscription(endpoint)
+    return {"unsubscribed": True}
 
 
 @app.get("/")

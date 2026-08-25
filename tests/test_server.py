@@ -206,3 +206,149 @@ def test_api_key_is_enforced_when_set(client, settings):
         "/api/conversations", headers={"X-API-Key": "hunter2"}
     ).status_code == 200
     settings.server.api_key = ""
+
+
+# ---- background tasks through the API ----------------------------------
+
+
+def wait_for(client, task_id, timeout=4.0):
+    import time
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        task = client.get(f"/api/tasks/{task_id}").json()
+        if task["status"] not in {"queued", "running"}:
+            return task
+        time.sleep(0.05)
+    raise AssertionError(f"task never finished: {task}")
+
+
+def test_queue_a_task_and_collect_the_result(client):
+    created = client.post("/api/tasks", json={"prompt": "look into it"})
+    assert created.status_code == 200
+    task_id = created.json()["id"]
+
+    task = wait_for(client, task_id)
+    assert task["status"] == "done"
+    assert "Hello from the model." in task["result"]
+
+
+def test_tasks_appear_in_the_listing(client):
+    task_id = client.post("/api/tasks", json={"prompt": "something"}).json()["id"]
+    wait_for(client, task_id)
+    assert any(t["id"] == task_id for t in client.get("/api/tasks").json())
+
+
+def test_an_empty_task_prompt_is_rejected(client):
+    assert client.post("/api/tasks", json={"prompt": "  "}).status_code == 400
+
+
+def test_unknown_task_is_a_404(client):
+    assert client.get("/api/tasks/nope").status_code == 404
+
+
+def test_a_background_phrasing_is_handed_off_not_streamed(client):
+    """'report back' should queue, not block the request."""
+    events = read_sse(
+        client.post("/api/chat", json={"message": "research the thing and report back"})
+    )
+    kinds = [e["type"] for e in events]
+    assert "task" in kinds
+    task_id = next(e["text"] for e in events if e["type"] == "task")
+    assert wait_for(client, task_id)["status"] == "done"
+
+
+def test_a_normal_message_is_not_handed_off(client):
+    events = read_sse(client.post("/api/chat", json={"message": "what is 2+2"}))
+    assert "task" not in [e["type"] for e in events]
+
+
+def test_push_key_endpoint_reports_configuration(client):
+    body = client.get("/api/push/key").json()
+    assert body["enabled"] is False and body["public_key"] == ""
+
+
+def test_push_subscribe_requires_endpoint_and_keys(client):
+    assert client.post("/api/push/subscribe", json={}).status_code == 400
+    ok = client.post(
+        "/api/push/subscribe",
+        json={"endpoint": "https://push.example/abc", "keys": {"p256dh": "k", "auth": "a"}},
+    )
+    assert ok.json() == {"subscribed": True}
+    assert len(server.state.store.list_subscriptions()) == 1
+
+    client.post("/api/push/unsubscribe", json={"endpoint": "https://push.example/abc"})
+    assert server.state.store.list_subscriptions() == []
+
+
+def test_health_reports_queue_and_voice(client):
+    body = client.get("/api/health").json()
+    assert "queued" in body["tasks"] and "running" in body["tasks"]
+    assert "stt" in body["voice"] and "web_push" in body["notify"]
+
+
+# ---- feedback and citations through the API ----------------------------
+
+
+def test_feedback_is_accepted_and_stored(client):
+    body = client.post(
+        "/api/feedback",
+        json={"rating": "up", "model": "qwen2.5:14b-instruct", "category": "code"},
+    ).json()
+    assert body["id"] > 0 and body["remembered"] is False
+    assert client.get("/api/feedback").json()[0]["rating"] == "up"
+
+
+def test_a_downvote_with_a_note_becomes_a_memory(client):
+    """The note is worth more than the vote — keep it."""
+    body = client.post(
+        "/api/feedback",
+        json={"rating": "down", "note": "I use Postgres, not MySQL"},
+    ).json()
+    assert body["remembered"] is True
+
+    memories = client.get("/api/memories").json()
+    assert any("Postgres" in memory["text"] for memory in memories)
+
+
+def test_a_downvote_without_a_note_is_recorded_but_not_remembered(client):
+    body = client.post("/api/feedback", json={"rating": "down"}).json()
+    assert body["remembered"] is False
+
+
+def test_an_invalid_rating_is_rejected(client):
+    assert client.post("/api/feedback", json={"rating": "sideways"}).status_code == 400
+
+
+def test_documents_endpoint_reports_status(client):
+    body = client.get("/api/documents").json()
+    assert body["enabled"] is False and body["files"] == 0
+
+
+def test_reindex_is_refused_when_rag_is_off(client):
+    assert client.post("/api/documents/reindex").status_code == 400
+
+
+def test_an_explicit_config_is_what_actually_gets_served(tmp_path, monkeypatch):
+    """`vesti --config other.toml serve` must serve other.toml, not the default."""
+    from vesti import config as config_module
+    from vesti.__main__ import main
+
+    custom = tmp_path / "custom.toml"
+    custom.write_text(
+        'persona = "coder"\n\n[server]\nport = 9911\n\n[models]\nchat = "custom:7b"\n'
+    )
+
+    served = {}
+    monkeypatch.setattr(
+        "vesti.server.serve", lambda settings: served.update(settings=settings)
+    )
+    monkeypatch.setattr(config_module, "_cached", None)
+
+    main(["--config", str(custom), "serve"])
+
+    assert served["settings"].models.chat == "custom:7b"
+    # And the process-wide settings the lifespan reads agree.
+    assert config_module.get_settings().models.chat == "custom:7b"
+    assert config_module.get_settings().persona == "coder"
+    monkeypatch.setattr(config_module, "_cached", None)

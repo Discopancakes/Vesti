@@ -7,6 +7,7 @@ const els = {
   useTools: $("use-tools"), status: $("status-line"), pill: $("backend-pill"),
   attachments: $("attachments"), fileInput: $("file-input"),
   memoryDialog: $("memory-dialog"), memoryList: $("memory-list"), sidebar: $("sidebar"),
+  taskDialog: $("task-dialog"), taskList: $("task-list"), pushToggle: $("push-toggle"),
 };
 
 const state = {
@@ -198,6 +199,7 @@ async function send(text) {
   let buffer = "";
   let openTool = null;
   let thinking = null;
+  let usedModel = null;
   state.controller = new AbortController();
 
   try {
@@ -272,12 +274,39 @@ async function send(text) {
             break;
           }
           case "model": {
+            usedModel = { model: event.text, category: event.data?.category || "" };
             // Show which model the router handed this turn to.
             const tag = document.createElement("div");
             tag.className = "model-tag";
             tag.textContent = event.text;
             tag.title = event.data?.why || "";
             bubble.parentElement.insertBefore(tag, bubble.nextSibling);
+            break;
+          }
+          case "task": {
+            // The request was handed to the background queue.
+            const chip = document.createElement("div");
+            chip.className = "task-chip";
+            chip.innerHTML =
+              `<span>&#9203;</span><span>queued as <code>${escapeHtml(event.text)}</code>` +
+              ` &mdash; I'll notify you when it's done</span>`;
+            bubble.insertBefore(chip, cursor);
+            break;
+          }
+          case "sources": {
+            const list = document.createElement("div");
+            list.className = "sources";
+            const items = (event.data?.sources || [])
+              .map((source, i) => {
+                const label = escapeHtml(source.title || source.url);
+                return source.kind === "document"
+                  ? `<span class="src">[${i + 1}] ${label}</span>`
+                  : `<a class="src" href="${escapeHtml(source.url)}" target="_blank"` +
+                    ` rel="noopener noreferrer">[${i + 1}] ${label}</a>`;
+              })
+              .join("");
+            list.innerHTML = `<span class="src-label">sources</span>${items}`;
+            bubble.insertBefore(list, cursor);
             break;
           }
           case "title":
@@ -303,6 +332,7 @@ async function send(text) {
   } finally {
     cursor.remove();
     if (thinking) thinking.querySelector(".tstate").textContent = "done";
+    if (buffer.trim()) bubble.appendChild(rateBar(usedModel));
     setStreaming(false);
     loadConversations();
   }
@@ -465,6 +495,171 @@ async function showMemories() {
   els.memoryDialog.showModal();
 }
 
+/* Thumbs up/down. A downvote asks what was wrong, and the answer is kept as
+   a correction -- that is worth more than the vote itself. */
+function rateBar(used) {
+  const bar = document.createElement("div");
+  bar.className = "rate";
+
+  const send = async (rating) => {
+    let note = "";
+    if (rating === "down") {
+      note = prompt("What was wrong with that? (optional)") || "";
+    }
+    bar.classList.add("rated");
+    bar.dataset.rating = rating;
+    try {
+      await fetch("/api/feedback", {
+        method: "POST",
+        headers: headers(),
+        body: JSON.stringify({
+          rating,
+          note,
+          conversation_id: state.conversationId,
+          model: used?.model || "",
+          category: used?.category || "",
+        }),
+      });
+    } catch { /* feedback is best-effort */ }
+  };
+
+  for (const [rating, glyph, title] of [
+    ["up", "\u{1F44D}", "Good answer"],
+    ["down", "\u{1F44E}", "Not right — tell it why"],
+  ]) {
+    const button = document.createElement("button");
+    button.textContent = glyph;
+    button.title = title;
+    button.onclick = () => send(rating);
+    bar.appendChild(button);
+  }
+  return bar;
+}
+
+/* --------------------------------------------------------------- tasks */
+
+const TASK_STATES = { done: "done", failed: "failed", running: "running" };
+
+async function showTasks() {
+  let tasks = [];
+  try { tasks = await api("/api/tasks"); } catch { /* render empty below */ }
+
+  els.taskList.innerHTML = tasks.length
+    ? ""
+    : '<p class="muted">Nothing queued. Ask for something "in the background".</p>';
+
+  for (const task of tasks) {
+    const row = document.createElement("div");
+    row.className = "task";
+
+    const state = document.createElement("span");
+    state.className = `state ${TASK_STATES[task.status] || ""}`;
+    state.textContent = task.status;
+
+    const body = document.createElement("div");
+    body.className = "task-body";
+    const prompt = document.createElement("div");
+    prompt.className = "task-prompt";
+    prompt.textContent = task.prompt;
+    body.appendChild(prompt);
+
+    if (task.result || task.error) {
+      const result = document.createElement("div");
+      result.className = "task-result";
+      result.textContent = task.error || task.result;
+      body.appendChild(result);
+    }
+    // Live trace while a task is still being worked.
+    if (task.progress?.length) {
+      const steps = document.createElement("div");
+      steps.className = "task-steps";
+      steps.textContent = task.progress.slice(-3).join(" · ");
+      body.appendChild(steps);
+    }
+
+    row.append(state, body);
+
+    if (task.status === "queued" || task.status === "running") {
+      const cancel = document.createElement("button");
+      cancel.className = "del";
+      cancel.textContent = "✕";
+      cancel.title = "Cancel";
+      cancel.onclick = async () => {
+        await fetch(`/api/tasks/${task.id}`, { method: "DELETE", headers: headers() });
+        showTasks();
+      };
+      row.appendChild(cancel);
+    }
+    els.taskList.appendChild(row);
+  }
+
+  await syncPushToggle();
+  if (!els.taskDialog.open) els.taskDialog.showModal();
+}
+
+/* ---- web push ---- */
+
+function urlBase64ToUint8Array(base64) {
+  const padded = (base64 + "=".repeat((4 - (base64.length % 4)) % 4))
+    .replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(padded);
+  return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+}
+
+async function currentSubscription() {
+  if (!("serviceWorker" in navigator) || !("PushManager" in window)) return null;
+  const registration = await navigator.serviceWorker.ready;
+  return registration.pushManager.getSubscription();
+}
+
+async function syncPushToggle() {
+  const supported = "PushManager" in window;
+  let key = null;
+  try { key = await api("/api/push/key"); } catch { /* server may not have it */ }
+
+  const usable = supported && key?.enabled && key?.public_key;
+  els.pushToggle.disabled = !usable;
+  els.pushToggle.parentElement.title = usable
+    ? "Get a notification when a background task finishes"
+    : "Push is not configured — run `vesti push keys` and enable it in vesti.toml";
+  if (!usable) { els.pushToggle.checked = false; return; }
+
+  els.pushToggle.checked = Boolean(await currentSubscription());
+  els.pushToggle.onchange = () => togglePush(key.public_key);
+}
+
+async function togglePush(publicKey) {
+  try {
+    if (!els.pushToggle.checked) {
+      const existing = await currentSubscription();
+      if (existing) {
+        await fetch("/api/push/unsubscribe", {
+          method: "POST", headers: headers(),
+          body: JSON.stringify({ endpoint: existing.endpoint }),
+        });
+        await existing.unsubscribe();
+      }
+      return;
+    }
+    if ((await Notification.requestPermission()) !== "granted") {
+      els.pushToggle.checked = false;
+      return;
+    }
+    const registration = await navigator.serviceWorker.ready;
+    const subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(publicKey),
+    });
+    await fetch("/api/push/subscribe", {
+      method: "POST", headers: headers(),
+      body: JSON.stringify(subscription.toJSON()),
+    });
+  } catch (err) {
+    els.pushToggle.checked = false;
+    console.warn("push subscription failed", err);
+  }
+}
+
 /* ---------------------------------------------------------- listeners */
 
 els.send.onclick = () => send();
@@ -472,6 +667,7 @@ els.stop.onclick = () => state.controller?.abort();
 $("new-chat").onclick = newChat;
 $("toggle-sidebar").onclick = () => els.sidebar.classList.toggle("collapsed");
 $("show-memories").onclick = showMemories;
+$("show-tasks").onclick = showTasks;
 $("attach").onclick = () => els.fileInput.click();
 els.fileInput.onchange = (e) => { attachFiles(e.target.files); e.target.value = ""; };
 
@@ -522,9 +718,15 @@ $("install").onclick = async () => {
   $("install").hidden = true;
 };
 
+const launchParams = new URLSearchParams(location.search);
 // Launched from the home-screen "New chat" shortcut.
-if (new URLSearchParams(location.search).get("new")) {
+if (launchParams.get("new")) {
   history.replaceState(null, "", "/");
+}
+// Opened by tapping a task-finished notification.
+if (launchParams.get("task")) {
+  history.replaceState(null, "", "/");
+  showTasks();
 }
 
 document.documentElement.dataset.theme = localStorage.getItem("vesti-theme") || "dark";

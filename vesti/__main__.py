@@ -41,11 +41,30 @@ def main(argv: list[str] | None = None) -> int:
     plugin_new.add_argument("name")
     plugin_sub.add_parser("list", help="show installed plugins and their tools")
 
+    tasks = sub.add_parser("tasks", help="inspect background tasks")
+    tasks.add_argument("--status", default=None, help="queued | running | done | failed")
+    tasks.add_argument("--show", default=None, metavar="ID", help="print one task in full")
+    tasks.add_argument("--cancel", default=None, metavar="ID")
+
+    sub.add_parser("mcp", help="show configured MCP servers and their tools")
+
+    index = sub.add_parser("index", help="index your documents for retrieval")
+    index.add_argument("--force", action="store_true", help="re-read every file")
+    index.add_argument("--search", default=None, metavar="QUERY")
+
+    push = sub.add_parser("push", help="web push notifications")
+    push_sub = push.add_subparsers(dest="push_command")
+    push_sub.add_parser("keys", help="generate a VAPID keypair for vesti.toml")
+    push_sub.add_parser("status", help="show push configuration and subscribers")
+
     args = parser.parse_args(argv)
 
-    from .config import load_settings
+    from .config import load_settings, set_settings
 
     settings = load_settings(args.config) if args.config else get_settings()
+    # Everything downstream (including the server's lifespan) reads the
+    # process-wide settings, so an explicit --config has to become those.
+    set_settings(settings)
 
     command = args.command or "serve"
 
@@ -99,6 +118,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if command == "plugin":
         return _plugin(settings, args)
+
+    if command == "tasks":
+        return _tasks(settings, args)
+
+    if command == "index":
+        return asyncio.run(_index(settings, args))
+
+    if command == "mcp":
+        return asyncio.run(_mcp(settings))
+
+    if command == "push":
+        return _push(settings, args)
 
     if command == "models":
         return asyncio.run(_models(settings))
@@ -174,6 +205,19 @@ async def _doctor(settings) -> int:
     if not settings.tools.allow_shell:
         print("               (shell disabled — set tools.allow_shell = true to enable)")
 
+    from .voice import Voice
+
+    voice = Voice(settings)
+    if settings.voice.enabled:
+        status = voice.status()
+        stt = "OK" if status["stt"]["available"] else "MISSING (faster-whisper)"
+        tts = "OK" if status["tts"]["available"] else "MISSING (piper)"
+        print(f"voice          speech-to-text {stt}, text-to-speech {tts}")
+        if not status["stt"]["available"] or not status["tts"]["available"]:
+            problems.append('pip install "vesti[voice]"')
+    else:
+        print("voice          disabled (set voice.enabled = true)")
+
     if settings.tools.search_backend == "searxng":
         import httpx
 
@@ -196,6 +240,159 @@ async def _doctor(settings) -> int:
         return 1
     print("\nEverything checks out.")
     return 0
+
+
+async def _index(settings, args) -> int:
+    from .llm import build_backend
+    from .memory import Store
+    from .rag import DocumentIndex
+
+    store = Store(settings.db_path)
+    backend = build_backend(settings)
+    documents = DocumentIndex(settings, store, backend)
+    try:
+        if not documents.enabled:
+            print(
+                "Document indexing is off. In vesti.toml:\n\n"
+                "  [rag]\n"
+                "  enabled = true\n"
+                '  paths = ["~/notes", "~/projects/docs"]'
+            )
+            return 1
+
+        if args.search:
+            hits = await documents.search(args.search, limit=settings.rag.top_k)
+            if not hits:
+                print("no matches")
+                return 0
+            for hit in hits:
+                excerpt = hit["text"].strip().replace("\n", " ")[:160]
+                print(f"{hit['score']:.3f}  {hit['path']}\n       {excerpt}\n")
+            return 0
+
+        print(f"indexing {', '.join(documents.roots)}")
+        report = await documents.reindex(force=args.force)
+        print(
+            f"  {report.indexed} file(s) indexed, {report.skipped} unchanged, "
+            f"{report.removed} removed, {report.chunks} chunks"
+        )
+        for path, error in report.errors.items():
+            print(f"  error {path}: {error}")
+        stats = documents.stats()
+        if stats["chunks"] and not stats["embedded"]:
+            print("  (no embeddings — pull the embed model for semantic search)")
+        return 0
+    finally:
+        await backend.aclose()
+        store.close()
+
+
+async def _mcp(settings) -> int:
+    from .mcp import MCPManager
+
+    if not settings.mcp:
+        print("No MCP servers configured. Add one to vesti.toml:\n")
+        print("  [mcp.filesystem]")
+        print('  command = "npx"')
+        print('  args = ["-y", "@modelcontextprotocol/server-filesystem", "~/notes"]')
+        return 0
+
+    manager = MCPManager(settings)
+    report = await manager.start()
+    try:
+        for name, connection in manager.connections.items():
+            print(f"{name}  ({connection.transport})")
+            for tool in connection.tools:
+                print(f"    {name}_{tool.name:<28} {tool.description[:60]}")
+        for name, error in report["failed"].items():
+            print(f"{name}  FAILED: {error}")
+        if not settings.tools.allow_mcp:
+            print("\ntools.allow_mcp is false — these are not offered to the model")
+    finally:
+        await manager.stop()
+    return 1 if report["failed"] else 0
+
+
+def _tasks(settings, args) -> int:
+    from .memory import Store
+
+    store = Store(settings.db_path)
+    try:
+        if args.cancel:
+            ok = store.cancel_task(args.cancel)
+            print("Cancelled." if ok else "Nothing to cancel (already finished?).")
+            return 0 if ok else 1
+
+        if args.show:
+            task = store.get_task(args.show)
+            if not task:
+                print(f"no task {args.show}", file=sys.stderr)
+                return 1
+            print(f"{task['id']}  {task['status']}")
+            print(f"prompt: {task['prompt']}\n")
+            if task["steps"]:
+                import json as _json
+
+                try:
+                    for step in _json.loads(task["steps"]):
+                        print(f"  - {step}")
+                    print()
+                except ValueError:
+                    pass
+            print(task["error"] or task["result"] or "(no output)")
+            return 0
+
+        rows = store.list_tasks(status=args.status)
+        if not rows:
+            print("no background tasks")
+            return 0
+        for row in rows:
+            prompt = row["prompt"].replace("\n", " ")[:58]
+            print(f"{row['id']}  {row['status']:<10} {prompt}")
+        return 0
+    finally:
+        store.close()
+
+
+def _push(settings, args) -> int:
+    from .memory import Store
+    from .notify import WebPush, generate_vapid_keys
+
+    if args.push_command == "keys":
+        try:
+            keys = generate_vapid_keys()
+        except ImportError:
+            print(
+                'cryptography is not installed. Install it with:\n'
+                '  pip install "vesti[push]"',
+                file=sys.stderr,
+            )
+            return 1
+        print("Add this to vesti.toml:\n")
+        print("[push]")
+        print("enabled = true")
+        print(f'public_key = "{keys["public_key"]}"')
+        print(f'private_key = "{keys["private_key"]}"')
+        print('contact = "you@example.com"')
+        print("\nKeep the private key private; anyone with it can push to your devices.")
+        return 0
+
+    store = Store(settings.db_path)
+    try:
+        status = WebPush(settings, store).status()
+        print(f"enabled        {status['enabled']}")
+        keys_state = "set" if status["configured"] else "MISSING — run `vesti push keys`"
+        print(f"keys           {keys_state}")
+        library = (
+            "pywebpush installed"
+            if status["library"]
+            else 'MISSING — pip install "vesti[push]"'
+        )
+        print(f"library        {library}")
+        print(f"subscriptions  {status['subscriptions']}")
+        return 0
+    finally:
+        store.close()
 
 
 def _plugin(settings, args) -> int:

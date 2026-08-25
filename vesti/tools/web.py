@@ -54,8 +54,14 @@ async def web_search(ctx: ToolContext, query: str, max_results: int = 6) -> Tool
         return ToolResult(content=f"No results for {query!r}.", data={"results": []})
 
     lines = [f"Search results for {query!r}:"]
-    for index, hit in enumerate(hits, 1):
-        lines.append(f"{index}. {hit['title']}\n   {hit['url']}\n   {hit['snippet']}")
+    for hit in hits:
+        # The number is the citation index, so the model can write [1] and the
+        # UI can resolve it to the same source.
+        number = ctx.cite(hit["url"], hit["title"], kind="web")
+        lines.append(f"[{number}] {hit['title']}\n   {hit['url']}\n   {hit['snippet']}")
+    lines.append(
+        "\nCite these with their bracketed numbers when you use them, e.g. [1]."
+    )
     return ToolResult(content="\n".join(lines), data={"results": hits})
 
 
@@ -138,9 +144,11 @@ async def fetch_url(ctx: ToolContext, url: str, max_chars: int = 8000) -> ToolRe
     text = raw if "text/plain" in content_type or "json" in content_type else extract_text(raw)
     truncated = text[: max(500, int(max_chars))]
     suffix = "\n\n[truncated]" if len(text) > len(truncated) else ""
+    number = ctx.cite(url, _page_title(raw) or url, kind="web")
     return ToolResult(
-        content=f"Content of {url}:\n\n{truncated}{suffix}",
-        data={"url": url, "chars": len(text), "content_type": content_type},
+        content=f"[{number}] Content of {url}:\n\n{truncated}{suffix}",
+        data={"url": url, "chars": len(text), "content_type": content_type,
+              "citation": number},
     )
 
 
@@ -157,6 +165,14 @@ def extract_text(markup: str) -> str:
     text = html.unescape(text)
     lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
     return _BLANKS.sub("\n\n", "\n".join(line for line in lines if line)).strip()
+
+
+_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.DOTALL | re.IGNORECASE)
+
+
+def _page_title(markup: str) -> str:
+    match = _TITLE.search(markup)
+    return _clean(match.group(1))[:150] if match else ""
 
 
 def _clean(value: str) -> str:

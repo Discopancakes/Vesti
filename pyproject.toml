@@ -22,7 +22,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-voice = ["faster-whisper>=1.0", "piper-tts>=1.2", "sounddevice>=0.4"]
+# Speech in and out. Both are large; install only if you want to talk to it.
+voice = ["faster-whisper>=1.0", "piper-tts>=1.2"]
+# Web push, so an installed PWA can notify you while it is closed.
+push = ["pywebpush>=2.0", "cryptography>=42.0"]
+# Retrieval over PDFs. Plain text and code need nothing extra.
+rag = ["pypdf>=4.0"]
+all = ["vesti[voice,push,rag]"]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.3"]
 
 [project.scripts]

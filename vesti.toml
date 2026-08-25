@@ -96,3 +96,51 @@ token = ""
 # Who may use the bot. Leave empty and the first person to message it claims it.
 allowed_users = []
 group_requires_mention = true
+
+
+[agent]
+# How hard it works before answering.
+# plan: "auto" plans only when a request looks multi-step; "always" | "never".
+plan = "auto"
+# Check the answer against the request before returning it. Catches a local
+# model declaring success on work it only half did.
+verify = true
+max_verify_rounds = 1
+
+
+[rag]
+# Search your own notes, docs and code. Uses the same embedding model as memory.
+# Index with `vesti index`; ask about your files and it will search them.
+enabled = false
+paths = []                  # e.g. ["~/notes", "~/projects/docs"]
+chunk_size = 1200
+chunk_overlap = 150
+min_similarity = 0.3
+reindex_on_start = true
+
+
+[push]
+# Web push, so the installed app can notify you when a background task lands —
+# including on iOS, with the app closed. Generate keys with `vesti push keys`.
+enabled = false
+public_key = ""
+private_key = ""
+contact = "you@example.com"
+
+
+# ---- MCP servers -------------------------------------------------------
+# Connect to any Model Context Protocol server and its tools become available
+# to the model. This is the fastest way to add real capability — you don't have
+# to write any code. `vesti mcp` lists what connected.
+#
+# [mcp.filesystem]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "~/notes"]
+#
+# [mcp.github]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-github"]
+# env = { GITHUB_PERSONAL_ACCESS_TOKEN = "ghp_..." }
+#
+# [mcp.remote]
+# url = "http://localhost:3000/mcp"

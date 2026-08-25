@@ -61,9 +61,12 @@ class ToolSettings(BaseModel):
             "remember",
             "recall",
             "current_time",
+            "search_documents",
         ]
     )
     max_iterations: int = 8
+    # Offer every tool an MCP server exposes without listing each by name.
+    allow_mcp: bool = True
     # Filesystem tools are confined to these roots. "~" expands.
     workspace: str = "~/vesti-workspace"
     allow_shell: bool = False
@@ -73,6 +76,20 @@ class ToolSettings(BaseModel):
     searxng_url: str = "http://localhost:8888"
     search_backend: Literal["searxng", "duckduckgo", "none"] = "searxng"
     max_fetch_bytes: int = 400_000
+
+
+class RagSettings(BaseModel):
+    """Retrieval over your own documents."""
+
+    enabled: bool = False
+    # Folders (or single files) to index. "~" expands.
+    paths: list[str] = Field(default_factory=list)
+    chunk_size: int = 1200
+    chunk_overlap: int = 150
+    min_similarity: float = 0.3
+    top_k: int = 5
+    # Re-scan for changed files when the server starts.
+    reindex_on_start: bool = True
 
 
 class MemorySettings(BaseModel):
@@ -99,6 +116,17 @@ class ServerSettings(BaseModel):
     api_key: str = ""
 
 
+class AgentSettings(BaseModel):
+    """How hard the agent works before it answers."""
+
+    # "auto" plans only when a request looks multi-step; "always" / "never".
+    plan: Literal["auto", "always", "never"] = "auto"
+    # Check the answer against the request before returning it.
+    verify: bool = True
+    # How many times a failed verification may send the model back round.
+    max_verify_rounds: int = 1
+
+
 class RouterSettings(BaseModel):
     """Pick the best installed model per task instead of always using one."""
 
@@ -109,6 +137,16 @@ class RouterSettings(BaseModel):
     prefer: dict[str, str] = Field(default_factory=dict)
     # Show which model handled each turn in the UI.
     explain: bool = True
+
+
+class PushSettings(BaseModel):
+    """Web push, so an installed PWA can notify you while it is closed."""
+
+    enabled: bool = False
+    # Generate with `vesti push keys` and paste the pair in here.
+    public_key: str = ""
+    private_key: str = ""
+    contact: str = "vesti@localhost"
 
 
 class TelegramSettings(BaseModel):
@@ -139,6 +177,11 @@ class Settings(BaseModel):
     openai_api_key: str = "local"
     persona: str = "grok"
     request_timeout: float = 300.0
+    # MCP servers to connect to, keyed by name. Each entry is either
+    # {command, args, env, cwd} for stdio or {url, headers} for HTTP.
+    # Their tools register as "<server>_<tool>" and must still be listed
+    # in tools.enabled (or tools.allow_mcp set) to be offered to the model.
+    mcp: dict[str, dict[str, Any]] = Field(default_factory=dict)
     # Drop .py files here to add tools. See `vesti plugin new`.
     plugins_dir: str = "~/.vesti/plugins"
 
@@ -146,10 +189,13 @@ class Settings(BaseModel):
     sampling: SamplingSettings = Field(default_factory=SamplingSettings)
     tools: ToolSettings = Field(default_factory=ToolSettings)
     memory: MemorySettings = Field(default_factory=MemorySettings)
+    rag: RagSettings = Field(default_factory=RagSettings)
     voice: VoiceSettings = Field(default_factory=VoiceSettings)
     server: ServerSettings = Field(default_factory=ServerSettings)
     telegram: TelegramSettings = Field(default_factory=TelegramSettings)
     router: RouterSettings = Field(default_factory=RouterSettings)
+    push: PushSettings = Field(default_factory=PushSettings)
+    agent: AgentSettings = Field(default_factory=AgentSettings)
 
     @property
     def workspace_path(self) -> Path:
@@ -227,3 +273,14 @@ def get_settings(reload: bool = False) -> Settings:
     if _cached is None or reload:
         _cached = load_settings()
     return _cached
+
+
+def set_settings(settings: Settings) -> None:
+    """Make these the process-wide settings.
+
+    Needed because the server's lifespan calls get_settings() rather than
+    receiving them: without this, `vesti --config other.toml serve` would
+    load that file and then quietly serve the default one.
+    """
+    global _cached
+    _cached = settings

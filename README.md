@@ -9,8 +9,15 @@ machine, your data. No API keys, no subscription, no telemetry.
 - **Terminal client** — `vesti chat` over SSH.
 - **Picks the best model per task** — code goes to a coder model, maths to a reasoning
   model, images to a vision model, "hey" to something small and instant.
-- **Tools** — web search, Python execution, file read/write, shell, long-term memory.
-- **Remembers you** — durable facts stored locally with semantic recall.
+- **Works while you're away** — hand it a long job, get a notification when it lands.
+- **Plans and checks itself** — decomposes multi-step work, then verifies the answer
+  against what you actually asked before returning it.
+- **Tools** — web search, Python execution, file read/write, shell, long-term memory,
+  and your own documents.
+- **Speaks MCP** — connect any Model Context Protocol server and inherit its whole
+  toolset without writing code.
+- **Remembers you** — durable facts stored locally with semantic recall, and long
+  conversations compact instead of losing their beginning.
 - **Extensible without limit** — drop a `.py` file in the plugins directory and it has a
   new capability.
 
@@ -165,6 +172,128 @@ code = "qwen2.5-coder:32b"
 
 ---
 
+## Work that outlives a request
+
+Ask for something long — "research the top three vector databases and report back" —
+and Vesti queues it instead of making you watch a spinner. It works across as many tool
+rounds as it needs and pushes the result back when it's done.
+
+```bash
+vesti tasks                 # what's queued, running, finished
+vesti tasks --show <id>     # the full result and the steps it took
+vesti tasks --cancel <id>
+```
+
+Phrases like *"in the background"*, *"report back"*, *"let me know when"* trigger the
+hand-off; everything else answers immediately as usual. The queue lives in SQLite, so a
+restart resumes rather than forgets.
+
+**Getting told when it lands.** In Telegram it just replies. For the installed app, turn
+on web push — an iPhone will notify you with the app closed:
+
+```bash
+vesti push keys      # generate a VAPID keypair, paste it into vesti.toml
+```
+
+Then open **Tasks → Notify me when tasks finish** in the app.
+
+---
+
+## Planning and self-checking
+
+A local model will cheerfully declare success on work it only half did. Two things push
+back on that:
+
+- **Planning.** A request that looks multi-step gets broken into a checklist first, and
+  the model works against it. Simple questions skip this entirely — no added latency.
+- **Verification.** Before an answer is final, a second pass checks it against your
+  original request. If something was skipped, invented, or claimed without being run,
+  the critique goes back in and the model gets another round.
+
+```toml
+[agent]
+plan = "auto"        # "always" | "never"
+verify = true
+max_verify_rounds = 1
+```
+
+Independent tool calls in one turn run concurrently, so three searches take as long as
+the slowest rather than the sum.
+
+---
+
+## Your own documents
+
+Point it at your notes and it can answer from them, using the same embedding model as
+memory:
+
+```toml
+[rag]
+enabled = true
+paths = ["~/notes", "~/projects/docs"]
+```
+
+```bash
+vesti index                      # incremental — only changed files are re-read
+vesti index --search "that api key thing"
+```
+
+Plain text, markdown and code need nothing extra; PDFs want `pip install "vesti[rag]"`.
+Answers cite what they used, so you can check where a claim came from.
+
+---
+
+## Connecting MCP servers
+
+Plugins mean writing Python. MCP means pointing at a server someone already wrote and
+inheriting its whole toolset — GitHub, Postgres, filesystem, Slack, home automation:
+
+```toml
+[mcp.filesystem]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "~/notes"]
+
+[mcp.github]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "ghp_..." }
+```
+
+```bash
+vesti mcp     # what connected, and which tools it brought
+```
+
+Tools arrive namespaced (`github_create_issue`) so two servers can both expose a
+`search`. A server that fails to start is reported and skipped, never fatal. Both stdio
+and HTTP transports are supported.
+
+---
+
+## Talking to it
+
+```toml
+[voice]
+enabled = true
+whisper_model = "base.en"
+piper_voice = "en_US-amy-medium"
+```
+
+`pip install "vesti[voice]"` gets faster-whisper for transcription and Piper for speech,
+both running locally. If either is missing, that half reports unavailable and everything
+else carries on.
+
+---
+
+## Telling it when it's wrong
+
+Every answer gets a quiet thumbs up/down. A downvote asks what was wrong, and **the note
+is kept as a correction in long-term memory** — worth considerably more than the vote.
+The votes also nudge model routing: if the 32B keeps disappointing you on code while the
+14B doesn't, routing follows the evidence. Bounded so a couple of votes tilt a close
+call without overriding a real capability gap.
+
+---
+
 ## Tools
 
 | Tool | What it does |
@@ -174,8 +303,11 @@ code = "qwen2.5-coder:32b"
 | `run_python` | Execute Python and return the output |
 | `shell` | Run a shell command (off by default) |
 | `read_file` / `write_file` / `list_dir` | Files, confined to the workspace |
+| `search_documents` | Your own indexed notes, docs and code |
 | `remember` / `recall` / `forget` | Long-term memory |
 | `current_time` | The current date and time |
+
+Plus anything your plugins and MCP servers add.
 
 File tools are confined to `tools.workspace` (`~/vesti-workspace` by default) and
 path traversal is refused. Python and shell run with a wall-clock timeout. The shell
@@ -268,6 +400,10 @@ vesti ask "what is 12 factorial?"   # one-shot, prints and exits
 vesti telegram                 # Telegram bridge
 vesti doctor                   # check the setup, report what's missing
 vesti models                   # installed models and routing
+vesti tasks                    # background work
+vesti index                    # index your documents
+vesti mcp                      # connected MCP servers and their tools
+vesti push keys                # generate web-push keys
 vesti plugin new <name>        # scaffold a plugin
 vesti plugin list              # what's loaded
 ```
@@ -298,7 +434,7 @@ VESTI_MODELS__CHAT=llama3.3:70b VESTI_SERVER__PORT=9000 vesti serve
 
 ```bash
 ./.venv/bin/pip install -e ".[dev]"
-./.venv/bin/pytest              # 160 tests, no model server required
+./.venv/bin/pytest              # 298 tests, no model server required
 ```
 
 The test suite mocks the model server, so it runs offline and fast. Layout:
@@ -306,10 +442,16 @@ The test suite mocks the model server, so it runs offline and fast. Layout:
 | File | Responsibility |
 | --- | --- |
 | `agent.py` | The turn loop: stream, call tools, feed results back |
+| `planner.py` | Decomposing multi-step work and checking the answer |
 | `llm.py` | Backends — Ollama and OpenAI-compatible |
 | `router.py` | Which model handles which task |
 | `protocol.py` | Tool-call and reasoning-tag parsing for models without native tools |
-| `memory.py` | SQLite conversations and semantic memory |
+| `memory.py` | SQLite: conversations, memory, documents, tasks, feedback |
+| `tasks.py` | The background queue and its worker |
+| `notify.py` | Web push and delivery of finished work |
+| `rag.py` | Indexing and searching your own files |
+| `mcp.py` | Model Context Protocol client |
+| `voice.py` | Speech in and out |
 | `tools/` | Built-in tools |
 | `plugins.py` | Loading your own |
 | `server.py` | HTTP API and SSE streaming |
