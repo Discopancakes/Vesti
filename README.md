@@ -29,13 +29,30 @@ machine, your data. No API keys, no subscription, no telemetry.
 
 ## Quick start
 
+**macOS / Linux**
+
 ```bash
 git clone <your-repo> vesti && cd vesti
 ./scripts/setup.sh          # installs deps, pulls models, checks everything
 ./.venv/bin/vesti serve
 ```
 
+**Windows** (PowerShell, from the repo root)
+
+```powershell
+git clone <your-repo> vesti; cd vesti
+.\scripts\setup.ps1        # same thing, and picks model sizes from your VRAM
+.\.venv\Scripts\vesti.exe --config vesti.local.toml serve
+```
+
+If PowerShell refuses to run the script, allow it for that session only:
+`Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`
+
 Open <http://localhost:8080>.
+
+> **Windows caveat:** the execution sandbox uses bubblewrap, which is Linux-only. On
+> Windows `run_python` and `shell` execute directly as your user. The shell tool is off
+> by default; if you want isolation too, run Vesti inside WSL2.
 
 If you'd rather do it by hand:
 
