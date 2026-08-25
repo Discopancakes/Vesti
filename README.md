@@ -37,7 +37,17 @@ git clone <your-repo> vesti && cd vesti
 ./.venv/bin/vesti serve
 ```
 
-**Windows** (PowerShell, from the repo root)
+**Windows, from nothing** — paste into PowerShell. Installs Git, Python and Ollama
+via winget, then clones and sets up:
+
+```powershell
+winget install -e --id Git.Git --silent --accept-package-agreements --accept-source-agreements; winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements; winget install -e --id Ollama.Ollama --silent --accept-package-agreements --accept-source-agreements; $env:Path=[Environment]::GetEnvironmentVariable('Path','Machine')+';'+[Environment]::GetEnvironmentVariable('Path','User'); git clone https://github.com/Discopancakes/Vesti.git $HOME\Vesti; cd $HOME\Vesti; Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; .\scripts\setup.ps1
+```
+
+The `$env:Path=...` in the middle matters: winget updates PATH for *new* shells, so
+without it the freshly installed Python is invisible to the rest of the line.
+
+**Windows** (if you already have the repo)
 
 ```powershell
 git clone <your-repo> vesti; cd vesti
