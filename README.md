@@ -381,9 +381,19 @@ sandbox_network = true    # let sandboxed code reach the internet
 sandbox_readable = []     # extra paths it may read
 ```
 
-`auto` degrades to running directly when nothing is installed, and says so in
+`auto` degrades to running directly when nothing usable is installed, and says so in
 `vesti doctor` — silently running unsandboxed while implying isolation would be worse
 than not offering it. Use `require` to refuse instead.
+
+Installed is not the same as usable. Ubuntu 23.10+, unprivileged containers and
+hardened kernels restrict user namespaces, so `bwrap` is present and every invocation
+fails. Vesti probes the sandbox once at startup rather than trusting that the binary
+exists, and `vesti doctor` tells you which case you're in and how to fix it:
+
+```bash
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0   # Ubuntu 23.10+
+sudo sysctl -w kernel.unprivileged_userns_clone=1               # older kernels
+```
 
 ### Fully local search
 

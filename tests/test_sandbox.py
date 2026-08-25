@@ -14,13 +14,17 @@ def test_off_means_off(settings):
 def test_auto_degrades_when_nothing_is_installed(settings, monkeypatch):
     """Silently running unsandboxed is bad; refusing to run at all is worse."""
     settings.tools.sandbox = "auto"
-    monkeypatch.setattr("vesti.sandbox.detect", lambda: Sandbox(kind="none"))
+    monkeypatch.setattr(
+        "vesti.sandbox.detect", lambda **kwargs: Sandbox(kind="none")
+    )
     assert resolve(settings).active is False
 
 
 def test_require_refuses_when_nothing_is_installed(settings, monkeypatch):
     settings.tools.sandbox = "require"
-    monkeypatch.setattr("vesti.sandbox.detect", lambda: Sandbox(kind="none"))
+    monkeypatch.setattr(
+        "vesti.sandbox.detect", lambda **kwargs: Sandbox(kind="none")
+    )
     with pytest.raises(SandboxUnavailable, match="bubblewrap"):
         resolve(settings)
 
@@ -95,7 +99,9 @@ def test_status_reports_what_is_in_use(settings):
 
 def test_status_reports_the_error_for_require(settings, monkeypatch):
     settings.tools.sandbox = "require"
-    monkeypatch.setattr("vesti.sandbox.detect", lambda: Sandbox(kind="none"))
+    monkeypatch.setattr(
+        "vesti.sandbox.detect", lambda **kwargs: Sandbox(kind="none")
+    )
     report = status(settings)
     assert report["active"] is False and "require" in report["error"]
 
@@ -106,7 +112,9 @@ def test_status_reports_the_error_for_require(settings, monkeypatch):
 async def test_python_still_runs_with_no_sandbox_available(settings, monkeypatch):
     """auto must degrade to running directly, not refuse."""
     settings.tools.sandbox = "auto"
-    monkeypatch.setattr("vesti.sandbox.detect", lambda: Sandbox(kind="none"))
+    monkeypatch.setattr(
+        "vesti.sandbox.detect", lambda **kwargs: Sandbox(kind="none")
+    )
 
     ctx = ToolContext(settings=settings)
     result = await registry.get("run_python").run(ctx, code="print(6*7)")
@@ -118,7 +126,9 @@ async def test_python_refuses_when_a_sandbox_is_required_but_missing(
     settings, monkeypatch
 ):
     settings.tools.sandbox = "require"
-    monkeypatch.setattr("vesti.sandbox.detect", lambda: Sandbox(kind="none"))
+    monkeypatch.setattr(
+        "vesti.sandbox.detect", lambda **kwargs: Sandbox(kind="none")
+    )
 
     ctx = ToolContext(settings=settings)
     result = await registry.get("run_python").run(ctx, code="print(1)")
@@ -130,7 +140,9 @@ async def test_shell_refuses_when_a_sandbox_is_required_but_missing(
 ):
     settings.tools.allow_shell = True
     settings.tools.sandbox = "require"
-    monkeypatch.setattr("vesti.sandbox.detect", lambda: Sandbox(kind="none"))
+    monkeypatch.setattr(
+        "vesti.sandbox.detect", lambda **kwargs: Sandbox(kind="none")
+    )
 
     ctx = ToolContext(settings=settings)
     result = await registry.get("shell").run(ctx, command="echo hi")
@@ -145,16 +157,25 @@ async def test_the_sandbox_used_is_reported_in_the_result(settings, monkeypatch)
     assert result.data["sandbox"] == "none"
 
 
-# ---- against a real bubblewrap, when one is installed -------------------
+# ---- against a real sandbox, when one actually works --------------------
 
-import shutil
+from vesti.sandbox import detect
 
-needs_bwrap = pytest.mark.skipif(
-    shutil.which("bwrap") is None, reason="bubblewrap is not installed"
+# Installed is not the same as usable: CI runners and unprivileged containers
+# restrict user namespaces, so bwrap exists and every invocation fails.
+_working = detect()
+needs_sandbox = pytest.mark.skipif(
+    not _working.active,
+    reason=f"no usable sandbox here ({_working.broken or 'none installed'})",
+)
+# Network isolation needs a further privilege, restricted separately.
+_net = detect(network=False)
+needs_net_isolation = pytest.mark.skipif(
+    not _net.active, reason="network isolation is not permitted here"
 )
 
 
-@needs_bwrap
+@needs_sandbox
 async def test_sandboxed_python_actually_runs(settings):
     """The interpreter must be reachable inside the sandbox.
 
@@ -170,7 +191,7 @@ async def test_sandboxed_python_actually_runs(settings):
     assert result.data["sandbox"] == "bubblewrap"
 
 
-@needs_bwrap
+@needs_sandbox
 async def test_the_workspace_stays_writable_inside_the_sandbox(settings):
     settings.tools.sandbox = "require"
     ctx = ToolContext(settings=settings)
@@ -181,7 +202,7 @@ async def test_the_workspace_stays_writable_inside_the_sandbox(settings):
     assert (ctx.workspace / "inside.txt").read_text() == "ok"
 
 
-@needs_bwrap
+@needs_sandbox
 async def test_files_outside_the_workspace_are_not_readable(settings, tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text("private")
@@ -195,7 +216,7 @@ async def test_files_outside_the_workspace_are_not_readable(settings, tmp_path):
     assert "private" not in result.content
 
 
-@needs_bwrap
+@needs_sandbox
 async def test_writes_outside_the_workspace_never_reach_the_host(settings, tmp_path):
     """A write to an unbound path lands in the throwaway namespace, not on disk.
 
@@ -213,7 +234,8 @@ async def test_writes_outside_the_workspace_never_reach_the_host(settings, tmp_p
     assert not target.exists(), "the host filesystem was modified"
 
 
-@needs_bwrap
+@needs_sandbox
+@needs_net_isolation
 async def test_the_network_can_be_cut(settings):
     settings.tools.sandbox = "require"
     settings.tools.sandbox_network = False
@@ -231,3 +253,83 @@ async def test_the_network_can_be_cut(settings):
         ),
     )
     assert "BLOCKED" in result.content
+
+
+# ---- installed is not the same as usable -------------------------------
+
+
+def test_a_sandbox_that_cannot_start_is_not_used(monkeypatch):
+    """The failure mode this guards is severe: a sandbox that is present but
+    non-functional would wrap every command and break all code execution."""
+    import subprocess
+
+    from vesti import sandbox as sandbox_module
+
+    class Failed:
+        returncode = 1
+        stdout = b""
+        stderr = b"bwrap: setting up uid map: Permission denied"
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: Failed())
+    monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: f"/usr/bin/{name}")
+    sandbox_module.reset_probe_cache()
+
+    found = sandbox_module.detect()
+    assert found.active is False
+    assert "user namespaces" in found.broken
+    sandbox_module.reset_probe_cache()
+
+
+def test_the_explanation_is_actionable(monkeypatch):
+    from vesti.sandbox import _explain
+
+    message = _explain("bwrap: setting up uid map: Permission denied")
+    assert "sysctl" in message and "unprivileged_userns" in message
+
+
+def test_auto_falls_back_when_the_sandbox_is_broken(settings, monkeypatch):
+    import subprocess
+
+    from vesti import sandbox as sandbox_module
+
+    class Failed:
+        returncode = 1
+        stdout = b""
+        stderr = b"bwrap: setting up uid map: Permission denied"
+
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: Failed())
+    monkeypatch.setattr(sandbox_module.shutil, "which", lambda name: f"/usr/bin/{name}")
+    sandbox_module.reset_probe_cache()
+
+    settings.tools.sandbox = "auto"
+    assert sandbox_module.resolve(settings).active is False
+
+    settings.tools.sandbox = "require"
+    with pytest.raises(sandbox_module.SandboxUnavailable, match="user namespaces"):
+        sandbox_module.resolve(settings)
+    sandbox_module.reset_probe_cache()
+
+
+def test_the_probe_result_is_cached(monkeypatch):
+    """Probing spawns a process; doing it per tool call would be absurd."""
+    import subprocess
+
+    from vesti import sandbox as sandbox_module
+
+    calls = []
+
+    class Ok:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **k: (calls.append(1), Ok())[1]
+    )
+    sandbox_module.reset_probe_cache()
+
+    sandbox_module.probe("bubblewrap", "/usr/bin/bwrap")
+    sandbox_module.probe("bubblewrap", "/usr/bin/bwrap")
+    sandbox_module.probe("bubblewrap", "/usr/bin/bwrap")
+    assert len(calls) == 1
+    sandbox_module.reset_probe_cache()

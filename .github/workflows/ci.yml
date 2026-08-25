@@ -32,10 +32,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      # The sandbox tests exercise real isolation when bubblewrap is present,
-      # and skip when it is not. Install it so they actually run.
+      # The sandbox tests exercise real isolation when a working sandbox is
+      # present, and skip when there isn't one. Installing bubblewrap is not
+      # enough: Ubuntu 24.04 runners restrict unprivileged user namespaces, so
+      # bwrap is present and every invocation fails. Lift that too, tolerantly
+      # -- if the knob is missing the tests simply skip.
       - name: Install bubblewrap
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+
+      - name: Report sandbox availability
+        run: |
+          python -c "
+          from vesti.sandbox import detect
+          found = detect()
+          print('sandbox:', found.describe())
+          print('network isolation:', detect(network=False).describe())
+          "
+
 
       - name: Tests
         run: pytest -q

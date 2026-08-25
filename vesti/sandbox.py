@@ -17,10 +17,15 @@ than not offering it. Set `sandbox = "require"` to refuse instead.
 
 from __future__ import annotations
 
+import logging
 import shutil
+import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger("vesti.sandbox")
 
 
 class SandboxUnavailable(RuntimeError):
@@ -31,6 +36,8 @@ class SandboxUnavailable(RuntimeError):
 class Sandbox:
     kind: str          # "bubblewrap" | "firejail" | "none"
     binary: str = ""
+    # Set when the binary exists but cannot actually run here.
+    broken: str = ""
 
     @property
     def active(self) -> bool:
@@ -38,17 +45,89 @@ class Sandbox:
 
     def describe(self) -> str:
         if not self.active:
+            if self.broken:
+                return f"none ({self.broken})"
             return "none (code runs directly as your user)"
         return f"{self.kind} ({self.binary})"
 
 
-def detect() -> Sandbox:
-    """Find an available sandbox, preferring bubblewrap."""
+# Probing spawns a process, so remember the answer per (binary, network) pair.
+_probe_cache: dict[tuple[str, str, bool], str] = {}
+
+
+def probe(kind: str, binary: str, *, network: bool = True) -> str:
+    """Check that a sandbox actually works here. Returns "" if it does.
+
+    Installed is not the same as usable. Unprivileged user namespaces are
+    restricted by default on Ubuntu 23.10+, inside unprivileged containers, and
+    on hardened kernels -- bubblewrap is present and every invocation fails
+    with "setting up uid map: Permission denied". Without this check Vesti
+    would wrap every command and break all code execution with a message the
+    user cannot act on.
+    """
+    key = (kind, binary, network)
+    if key in _probe_cache:
+        return _probe_cache[key]
+
+    with tempfile.TemporaryDirectory() as scratch:
+        argv = wrap(
+            ["true"],
+            sandbox=Sandbox(kind=kind, binary=binary),
+            workspace=Path(scratch),
+            network=network,
+        )
+        try:
+            result = subprocess.run(
+                argv, capture_output=True, timeout=15, check=False
+            )
+            reason = (
+                ""
+                if result.returncode == 0
+                else _explain(result.stderr.decode("utf-8", "replace").strip())
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            reason = f"{kind} could not be started: {exc}"
+
+    _probe_cache[key] = reason
+    if reason:
+        # Logged here rather than in detect(), which runs on every tool call.
+        log.warning("%s is installed but unusable: %s", kind, reason)
+    return reason
+
+
+def _explain(stderr: str) -> str:
+    """Turn a sandbox failure into something the user can act on."""
+    lowered = stderr.lower()
+    if "uid map" in lowered or "user namespace" in lowered or "clone" in lowered:
+        return (
+            "unprivileged user namespaces are disabled on this system, so the "
+            "sandbox cannot start. Enable them with "
+            "`sudo sysctl -w kernel.unprivileged_userns_clone=1` (and on Ubuntu "
+            "23.10+ `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`), "
+            "or run Vesti in a container with the right privileges"
+        )
+    if "rtm_newaddr" in lowered or "loopback" in lowered:
+        return "network isolation is not permitted on this system"
+    return f"the sandbox failed to start: {stderr[:200]}"
+
+
+def detect(*, network: bool = True) -> Sandbox:
+    """Find a sandbox that is installed *and* actually works here."""
+    broken = ""
     for kind, name in (("bubblewrap", "bwrap"), ("firejail", "firejail")):
         binary = shutil.which(name)
-        if binary:
+        if not binary:
+            continue
+        reason = probe(kind, binary, network=network)
+        if not reason:
             return Sandbox(kind=kind, binary=binary)
-    return Sandbox(kind="none")
+        broken = broken or f"{kind} is installed but unusable: {reason}"
+    return Sandbox(kind="none", broken=broken)
+
+
+def reset_probe_cache() -> None:
+    """Forget probe results. For tests, and after changing system settings."""
+    _probe_cache.clear()
 
 
 def resolve(settings: Any) -> Sandbox:
@@ -56,12 +135,18 @@ def resolve(settings: Any) -> Sandbox:
     mode = getattr(settings.tools, "sandbox", "auto")
     if mode == "off":
         return Sandbox(kind="none")
-    found = detect()
+
+    found = detect(network=getattr(settings.tools, "sandbox_network", True))
     if mode == "require" and not found.active:
+        if found.broken:
+            raise SandboxUnavailable(
+                f'No usable sandbox, and tools.sandbox is "require": {found.broken}. '
+                'Fix that, or set tools.sandbox = "auto" to run without isolation.'
+            )
         raise SandboxUnavailable(
-            "tools.sandbox is \"require\" but neither bubblewrap nor firejail is "
+            'tools.sandbox is "require" but neither bubblewrap nor firejail is '
             "installed. Install one (apt install bubblewrap), or set "
-            "tools.sandbox = \"auto\"."
+            'tools.sandbox = "auto".'
         )
     return found
 
@@ -162,4 +247,7 @@ def status(settings: Any) -> dict[str, Any]:
         "active": sandbox.active,
         "kind": sandbox.kind,
         "detail": sandbox.describe(),
+        # Present but unusable is the case worth surfacing loudly: the user
+        # installed a sandbox and is not getting one.
+        "broken": sandbox.broken,
     }
