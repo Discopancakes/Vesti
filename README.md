@@ -37,30 +37,24 @@ git clone <your-repo> vesti && cd vesti
 ./.venv/bin/vesti serve
 ```
 
-**Windows, from nothing** — paste into PowerShell. Installs Git, Python and Ollama
-via winget, then clones and sets up:
+**Windows** — paste this into PowerShell. That's the whole install:
 
 ```powershell
-winget install -e --id Git.Git --silent --accept-package-agreements --accept-source-agreements; winget install -e --id Python.Python.3.12 --silent --accept-package-agreements --accept-source-agreements; winget install -e --id Ollama.Ollama --silent --accept-package-agreements --accept-source-agreements; $env:Path=[Environment]::GetEnvironmentVariable('Path','Machine')+';'+[Environment]::GetEnvironmentVariable('Path','User'); git clone https://github.com/Discopancakes/Vesti.git $HOME\Vesti; cd $HOME\Vesti; git checkout claude/local-grok-bot-3v8853; Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force; .\scripts\setup.ps1
+irm https://raw.githubusercontent.com/Discopancakes/Vesti/HEAD/scripts/bootstrap.ps1 | iex
 ```
 
-Two load-bearing bits in the middle of that line:
+It installs whatever is missing (Python, Ollama), puts the code in
+`%USERPROFILE%\Vesti`, builds the virtualenv, pulls models sized to your GPU,
+checks the result, and offers to start it and to launch on login. Piping to
+`iex` runs it without touching your execution policy, and there is nothing to
+clone first.
 
-- `$env:Path=...` — winget updates PATH for *new* shells, so without re-reading it the
-  Python it just installed is invisible to the rest of the command.
-- `git checkout ...` — until this branch is merged, `main` is an empty initial commit.
-  Clone without the checkout and you get an empty directory and no setup script.
+Run it again whenever you like — it skips what is already done, and it will not
+touch uncommitted work in the checkout. From inside a clone,
+`.\scripts\bootstrap.ps1` sets up that copy instead of a second one.
 
-**Windows** (if you already have the repo)
-
-```powershell
-git clone <your-repo> vesti; cd vesti
-.\scripts\setup.ps1        # same thing, and picks model sizes from your VRAM
-.\.venv\Scripts\vesti.exe --config vesti.local.toml serve
-```
-
-If PowerShell refuses to run the script, allow it for that session only:
-`Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`
+It needs no admin rights of its own; winget may ask for elevation if a package
+it installs has no per-user version.
 
 Open <http://localhost:8080>.
 

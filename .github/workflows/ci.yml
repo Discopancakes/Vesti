@@ -73,6 +73,42 @@ jobs:
       - run: pip install ruff
       - run: ruff check vesti/ tests/ scripts/
 
+  # The Windows installer is the one part that can't be exercised anywhere else.
+  # Two bugs in it were invisible to review and to a Linux stand-in: splatting a
+  # bare string spreads its characters, so `py -3.12` ran as `py - 3 . 1 2` and
+  # every versioned candidate fell through; and a substring match on a model
+  # name counted qwen2.5-coder as the qwen2.5 you still needed to pull. Both
+  # only show up when the script runs on a machine with a real py launcher.
+  windows-setup:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser -SkipPublisherCheck
+          # Two rules are off on purpose. Write-Host: this is an interactive
+          # installer and its coloured output is the point. Invoke-Expression:
+          # the checks below define the installer's functions from its own AST
+          # so they can be tested without running the installer.
+          $bad = $false
+          foreach ($file in "scripts/bootstrap.ps1", "tests/bootstrap.tests.ps1") {
+            $found = Invoke-ScriptAnalyzer -Path $file -Severity Error,Warning `
+              -ExcludeRule PSAvoidUsingWriteHost,PSAvoidUsingInvokeExpression
+            if ($found) {
+              $bad = $true
+              $found | Format-Table -AutoSize | Out-String | Write-Host
+            }
+          }
+          if ($bad) { exit 1 }
+          Write-Host "clean"
+
+      - name: Installer checks
+        shell: pwsh
+        run: ./tests/bootstrap.tests.ps1
+
   web:
     runs-on: ubuntu-latest
     steps:

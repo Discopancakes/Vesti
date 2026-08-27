@@ -275,8 +275,11 @@ def load_settings(path: str | Path | None = None) -> Settings:
     config_path = Path(path) if path else DEFAULT_CONFIG_PATH
     data: dict[str, Any] = {}
     if config_path.exists():
-        with config_path.open("rb") as handle:
-            data = tomllib.load(handle)
+        # utf-8-sig, not utf-8: a config written by Windows PowerShell 5.1 or
+        # saved from Notepad starts with a UTF-8 BOM, and tomllib rejects that
+        # with "Invalid statement (at line 1, column 1)" -- which tells you
+        # nothing about the real problem. Decoding strips it when it's there.
+        data = tomllib.loads(config_path.read_bytes().decode("utf-8-sig"))
     data = _deep_merge(data, _env_overrides())
     return Settings.model_validate(data)
 

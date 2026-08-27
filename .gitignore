@@ -25,3 +25,6 @@ vesti.local.toml
 .vscode/
 .idea/
 .DS_Store
+
+# Written by scripts/bootstrap.ps1 on Windows
+start-vesti.cmd
