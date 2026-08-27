@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A second push to the same branch supersedes the first; don't burn minutes
+# finishing a run nobody will look at.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # The sandbox tests exercise real isolation when a working sandbox is
+      # present, and skip when there isn't one. Installing bubblewrap is not
+      # enough: Ubuntu 24.04 runners restrict unprivileged user namespaces, so
+      # bwrap is present and every invocation fails. Lift that too, tolerantly
+      # -- if the knob is missing the tests simply skip.
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+
+      - name: Report sandbox availability
+        run: |
+          python -c "
+          from vesti.sandbox import detect
+          found = detect()
+          print('sandbox:', found.describe())
+          print('network isolation:', detect(network=False).describe())
+          "
+
+
+      - name: Tests
+        run: pytest -q
+        # No model server here: the suite mocks it, and a test that needs one
+        # would be a bug in the test.
+        env:
+          VESTI_MEMORY__DB_PATH: ${{ runner.temp }}/vesti-ci.db
+          VESTI_TOOLS__WORKSPACE: ${{ runner.temp }}/vesti-ci-workspace
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install ruff
+      - run: ruff check vesti/ tests/ scripts/
+
+  # The Windows installer is the one part that can't be exercised anywhere else.
+  # Two bugs in it were invisible to review and to a Linux stand-in: splatting a
+  # bare string spreads its characters, so `py -3.12` ran as `py - 3 . 1 2` and
+  # every versioned candidate fell through; and a substring match on a model
+  # name counted qwen2.5-coder as the qwen2.5 you still needed to pull. Both
+  # only show up when the script runs on a machine with a real py launcher.
+  windows-setup:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint
+        shell: pwsh
+        run: |
+          Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser -SkipPublisherCheck
+          # Two rules are off on purpose. Write-Host: this is an interactive
+          # installer and its coloured output is the point. Invoke-Expression:
+          # the checks below define the installer's functions from its own AST
+          # so they can be tested without running the installer.
+          $bad = $false
+          foreach ($file in "scripts/bootstrap.ps1", "tests/bootstrap.tests.ps1") {
+            $found = Invoke-ScriptAnalyzer -Path $file -Severity Error,Warning `
+              -ExcludeRule PSAvoidUsingWriteHost,PSAvoidUsingInvokeExpression
+            if ($found) {
+              $bad = $true
+              $found | Format-Table -AutoSize | Out-String | Write-Host
+            }
+          }
+          if ($bad) { exit 1 }
+          Write-Host "clean"
+
+      - name: Installer checks
+        shell: pwsh
+        run: ./tests/bootstrap.tests.ps1
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # The web client has no build step, so a syntax check is the whole gate.
+      - name: Check client syntax
+        run: |
+          node --check vesti/web/app.js
+          node --check vesti/web/sw.js
+          python3 -c "import json; json.load(open('vesti/web/manifest.webmanifest'))"

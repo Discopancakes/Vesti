@@ -1,0 +1,26 @@
+{
+  "name": "Vesti",
+  "short_name": "Vesti",
+  "description": "A fully local AI assistant running on your own hardware.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0d0f13",
+  "theme_color": "#0d0f13",
+  "categories": ["productivity", "utilities"],
+  "icons": [
+    { "src": "/static/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/static/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    {
+      "src": "/static/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    { "name": "New chat", "url": "/?new=1", "icons": [
+      { "src": "/static/icons/icon-192.png", "sizes": "192x192" } ] }
+  ]
+}
